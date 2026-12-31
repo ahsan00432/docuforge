@@ -55,7 +55,8 @@ def check_required(cfg: dict):
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("command", choices=["preflight", "dry-run", "run", "resume", "export", "package"])
+    ap.add_argument("command", choices=["preflight", "dry-run", "run", "resume", "export", "package", "approve"])
+    ap.add_argument("gate", nargs="?", help="for approve: facts_and_script | visual_bible | candidates")
     ap.add_argument("--out", help="output root (default: /kaggle/working or ./out)")
     ap.add_argument("--auto-approve", action="store_true", help="dry-run only: auto-approve gates (flagged)")
     args = ap.parse_args(argv)
@@ -64,6 +65,20 @@ def main(argv=None) -> int:
     out = Path(args.out) if args.out else default_out()
     bundle = out / "project_bundle"
     temp = out / "temp"
+
+    if args.command == "approve":
+        if args.gate not in S.GATE_NAMES:
+            print(f"usage: run.py approve {{{' | '.join(S.GATE_NAMES)}}} --out DIR")
+            return 2
+        if not bundle.exists():
+            print(f"no bundle at {bundle}")
+            return 2
+        ctx = S.Ctx(bundle=bundle, temp=temp, cfg=cfg, manifest=Manifest(bundle), fixtures=ROOT / "fixtures",
+                    dry_run=False, auto_approve=False)
+        S.write_approval(ctx, args.gate, by="user (run.py approve)")
+        print(f"approved '{args.gate}' for the current content: {S.review_digest(ctx, args.gate)[:12]}")
+        return 0
+
     bundle.mkdir(parents=True, exist_ok=True)
 
     report, problems = preflight(out, temp)

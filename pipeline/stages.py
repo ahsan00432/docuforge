@@ -7,6 +7,7 @@ run_step, so a killed run resumes without broken files.
 import csv
 import hashlib
 import json
+from datetime import datetime
 import shutil
 import subprocess
 from dataclasses import dataclass, field
@@ -94,16 +95,64 @@ def export_inputs(ctx: "Ctx", seq):
 
 
 # ---------------------------------------------------------------- gates
+GATE_NAMES = ("facts_and_script", "visual_bible", "candidates")
+
+REVIEW_FILES = {
+    "facts_and_script": [("docs", "claims.json"), ("docs", "script.json")],
+    "visual_bible": [("docs", "visual_bible.json"), ("docs", "script.json")],
+}
+
+
+def review_digest(ctx: "Ctx", name: str) -> str:
+    """Digest of exactly what a reviewer sees at this gate. Any change to it voids the approval."""
+    h = hashlib.sha256(name.encode())
+    if name == "candidates":
+        sel = ctx.p("media", "video", "selected")
+        paths = sorted(sel.glob("*.mp4")) if sel.exists() else []
+        paths.append(ctx.p("docs", "overrides.json"))
+    else:
+        paths = [ctx.p(*parts) for parts in REVIEW_FILES[name]]
+    for path in paths:
+        h.update(path.name.encode())
+        h.update(file_digest(path).encode() if path.exists() else b"missing")
+    return h.hexdigest()
+
+
 def gate(ctx: Ctx, name: str):
+    """Pass only when the approval records the digest of the content as it is now.
+
+    Dry runs auto-approve (flagged as not human). Real runs raise GateRequired until
+    `python run.py approve <gate>` writes a fresh approval.
+    """
     f = ctx.p("approvals", f"{name}.ok")
+    current = review_digest(ctx, name)
+    stale = False
     if f.exists():
-        return
+        try:
+            rec = json.loads(f.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            rec = None
+        if isinstance(rec, dict) and rec.get("gate") == name and rec.get("content_sha256") == current:
+            return
+        stale = True
     if ctx.auto_approve and ctx.dry_run:
-        f.parent.mkdir(parents=True, exist_ok=True)
-        f.write_text("AUTO-APPROVED (dry-run). This is not a human approval.\n", encoding="utf-8")
-        ctx.flag("gates", f"gate '{name}' auto-approved in dry-run (NOT a human approval)")
+        write_approval(ctx, name)
+        msg = f"gate '{name}' auto-approved in dry-run (NOT a human approval)"
+        if stale:
+            msg += "; the earlier approval no longer matched the content"
+        ctx.flag("gates", msg)
         return
+    if stale:
+        ctx.flag("gates", f"approval for '{name}' is missing or no longer matches the reviewed content; approve again")
     raise GateRequired(name)
+
+
+def write_approval(ctx: "Ctx", name: str, by="auto (dry-run)"):
+    """Record approval of the current content. `run.py approve` calls this for real runs."""
+    save_json_atomic(ctx.p("approvals", f"{name}.ok"), {
+        "gate": name, "content_sha256": review_digest(ctx, name), "approved_by": by,
+        "approved_at": datetime.now().isoformat(timespec="seconds"),
+    })
 
 
 # ---------------------------------------------------------------- stage 1: research
