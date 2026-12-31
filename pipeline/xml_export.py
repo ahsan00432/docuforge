@@ -3,6 +3,7 @@
 Every position is an integer frame at timebase 24, ntsc FALSE.
 V1 selected clips | V2 graphics | A1 narration | A2 ambience | A4 music (ducked).
 """
+import textwrap
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from . import paths as _paths
@@ -139,13 +140,43 @@ def validate_timeline(xml_path, seq: dict, expected_total_frames: int, tolerance
     return True
 
 
+SUB_WIDTH = 42       # characters per subtitle line
+SUB_LINES = 2        # lines per cue
+
+
+def wrap_cues(subtitles):
+    """subtitles: [(start_frame, end_frame, text)] -> [(start_frame, end_frame, [line, ...])].
+
+    Each line is at most SUB_WIDTH characters and each cue at most SUB_LINES lines. A text longer than
+    one cue is split at line boundaries; its time is shared out in proportion to the characters in each
+    part, in whole frames, so the cues run back to back over the original span.
+    """
+    cues = []
+    for start, end, text in subtitles:
+        lines = textwrap.wrap(text, width=SUB_WIDTH, break_long_words=False, break_on_hyphens=False)
+        if not lines:
+            raise ValidationError(f"empty subtitle at frame {start}")
+        if any(len(w) > SUB_WIDTH for w in text.split()):
+            raise ValidationError(f"a word is longer than {SUB_WIDTH} characters: frame {start}")
+        parts = [lines[i:i + SUB_LINES] for i in range(0, len(lines), SUB_LINES)]
+        total = sum(len(" ".join(p)) for p in parts)
+        acc, cut = 0, start
+        for i, part in enumerate(parts):
+            acc += len(" ".join(part))
+            nxt = end if i == len(parts) - 1 else start + round((end - start) * acc / total)
+            cues.append((cut, nxt, part))
+            cut = nxt
+    return cues
+
+
 def write_srt(subtitles, path):
-    """subtitles: [(start_frame, end_frame, text)] sorted by start. UTF-8, SRT numbering from 1."""
+    """subtitles: [(start_frame, end_frame, text)] sorted by start. UTF-8, SRT numbering from 1.
+    Every cue is at most SUB_LINES lines of SUB_WIDTH characters (see wrap_cues)."""
     lines = []
-    for i, (s, e, text) in enumerate(subtitles, 1):
+    for i, (s, e, text_lines) in enumerate(wrap_cues(subtitles), 1):
         lines.append(str(i))
         lines.append(f"{srt_time(s)} --> {srt_time(e)}")
-        lines.append(text)
+        lines.extend(text_lines)
         lines.append("")
     Path(path).write_text("\n".join(lines), encoding="utf-8")
     return Path(path)
