@@ -7,6 +7,7 @@ run_step, so a killed run resumes without broken files.
 import csv
 import hashlib
 import json
+import os
 from datetime import datetime
 import shutil
 import subprocess
@@ -391,6 +392,67 @@ def _overrides(ctx):
     return json.loads(f.read_text(encoding="utf-8")) if f.exists() else {}
 
 
+def _video_index_path(ctx: Ctx, sid):
+    return ctx.p("media", "video", "index", f"{sid}.json")
+
+
+def _score(c, max_sharp):
+    return round(0.35 * 1.0 + 0.25 * min(1.0, c["motion"] / 10) + 0.25 * 1.0 + 0.15 * (c["sharp"] / max_sharp), 4)
+
+
+def _generate_candidates(ctx: Ctx, ffmpeg, shot, kf):
+    """Render candidates into the staging folder and score them. Returns a list of dicts with 'path'."""
+    sid, n = shot["id"], shot["gen_frames"]
+    stage = ctx.p("media", "video", "candidates")
+    stage.mkdir(parents=True, exist_ok=True)
+    cands = []
+    for k in (1, 2):
+        path = stage / f"{sid}_c{k}.mp4"
+        render_candidate(ffmpeg, kf, path, n, k)
+        if not qa.validate_video(path, expect_frames=n):
+            cands.append({"name": f"c{k}", "path": path, "pass": False, "motion": 0.0, "sharp": 0.0,
+                          "reason": "failed decode or frame-count gate"})
+            continue
+        motion = qa.motion(path)
+        cands.append({"name": f"c{k}", "path": path, "pass": motion > 1.0, "motion": motion,
+                      "sharp": qa.sharpness(path), "reason": "" if motion > 1.0 else "frozen or near-frozen"})
+    max_sharp = max([c["sharp"] for c in cands] + [0.0]) or 1.0
+    for c in cands:
+        c["score"] = _score(c, max_sharp) if c["sharp"] or c["motion"] else 0.0
+    if not any(c["pass"] for c in cands):
+        still = stage / f"{sid}_still.mp4"
+        render_still(ffmpeg, kf, still, n)
+        if not qa.validate_video(still, expect_frames=n):
+            raise ValidationError(f"{sid}: even the still fallback failed")
+        cands.append({"name": "still", "path": still, "pass": True, "motion": 0.0, "sharp": 0.0, "score": 0.0,
+                      "reason": "fallback: no generated candidate passed"})
+    return cands
+
+
+def _choose_winner(ctx: Ctx, sid, cands, want):
+    names = [c["name"] for c in cands]
+    if want is not None:
+        if want in names:
+            return want, "override"
+        ctx.flag("video", f"{sid}: override '{want}' is not a candidate ({', '.join(names)}); automatic choice used")
+    passing = [c for c in cands if c["pass"]]
+    best = max(passing, key=lambda c: c.get("score", 0.0))
+    return best["name"], ("fallback still" if best["name"] == "still" else "highest passing score")
+
+
+def _place_candidates(ctx: Ctx, sid, cands, winner, selected_tmp):
+    """Each candidate ends up in exactly one place: the winner in selected/, the rest in rejected/."""
+    rej = ctx.p("media", "video", "rejected")
+    rej.mkdir(parents=True, exist_ok=True)
+    for old in rej.glob(f"{sid}_*.mp4"):
+        old.unlink()
+    for c in cands:
+        if c["name"] == winner:
+            os.replace(c["path"], selected_tmp)
+        else:
+            os.replace(c["path"], rej / f"{sid}_{c['name']}.mp4")
+
+
 def s06_video(ctx: Ctx, shots, kf_hashes):
     ffmpeg = find_bin("ffmpeg")
     overrides = _overrides(ctx)
@@ -401,62 +463,34 @@ def s06_video(ctx: Ctx, shots, kf_hashes):
         inputs = [kf_hashes[sid], shot["gen_frames"], shot["seed"], overrides.get(sid), "zoompan-v1"]
 
         def produce(tmp, shot=shot, kf=kf, sid=sid):
-            cdir = ctx.p("media", "video", "candidates")
-            rdir = ctx.p("media", "video", "rejected")
-            cdir.mkdir(parents=True, exist_ok=True)
-            rdir.mkdir(parents=True, exist_ok=True)
-            n = shot["gen_frames"]
-            cands = []
-            for k in (1, 2):
-                cpath = cdir / f"{sid}_c{k}.mp4"
-                render_candidate(ffmpeg, kf, cpath, n, k)
-                if not qa.validate_video(cpath, expect_frames=n):
-                    continue
-                motion = qa.motion(cpath)
-                cands.append({"cand": f"c{k}", "path": cpath, "sharp": qa.sharpness(cpath),
-                              "motion": motion, "pass": motion > 1.0})
-            if cands:
-                max_sharp = max(c["sharp"] for c in cands) or 1.0
-                for c in cands:
-                    c["score"] = round(0.35 * 1.0 + 0.25 * min(1.0, c["motion"] / 10) + 0.25 * 1.0
-                                       + 0.15 * (c["sharp"] / max_sharp), 4)
-            passing = [c for c in cands if c["pass"]]
-            want = overrides.get(sid)
-            winner = next((c for c in passing if c["cand"] == want), None) if want else None
-            if winner is None and passing:
-                winner = max(passing, key=lambda c: c["score"])
-            if winner is None:
-                still = cdir / f"{sid}_still.mp4"
-                render_still(ffmpeg, kf, still, n)
-                if not qa.validate_video(still, expect_frames=n):
-                    raise ValidationError(f"{sid}: even the still fallback failed")
-                chosen_path, chosen_name, reason = still, "still", "no candidate passed; pan/zoom still used"
-            else:
-                chosen_path, chosen_name = winner["path"], winner["cand"]
-                reason = "override" if want == chosen_name else "highest passing score"
-            shutil.copyfile(chosen_path, tmp)
-            for c in cands:
-                if c is not winner:
-                    shutil.copyfile(c["path"], rdir / c["path"].name)
-            rows = [{"shot": sid, "candidate": c["cand"], "seed": shot["seed"],
-                     "score": c.get("score", ""), "motion": round(c["motion"], 3),
-                     "sharpness": round(c["sharp"], 2), "pass": c["pass"],
-                     "reason": reason if c is winner else "lower score or failed gate"} for c in cands]
-            if winner is None:
-                rows.append({"shot": sid, "candidate": "still", "seed": shot["seed"], "score": "",
-                             "motion": "", "sharpness": "", "pass": True, "reason": reason})
-            save_json_atomic(cdir / f"{sid}_scores.json", {"rows": rows, "chosen": chosen_name})
-            if winner is None:
+            cands = _generate_candidates(ctx, ffmpeg, shot, kf)
+            winner, reason = _choose_winner(ctx, sid, cands, overrides.get(sid))
+            _place_candidates(ctx, sid, cands, winner, tmp)
+            if reason == "fallback still":
                 ctx.flag("video", f"{sid}: no candidate passed; still fallback used (needs review)")
+            save_json_atomic(_video_index_path(ctx, sid), {
+                "shot": sid, "seed": shot["seed"], "winner": winner, "reason": reason,
+                "candidates": [{"name": c["name"], "pass": c["pass"], "score": c.get("score", ""),
+                                "motion": round(c["motion"], 3), "sharpness": round(c["sharp"], 2),
+                                "note": c["reason"], "selected": c["name"] == winner} for c in cands],
+            })
 
         run_step(ctx.manifest, f"s06_video:{sid}", inputs, out, produce,
                  lambda p, n=shot["gen_frames"]: qa.validate_video(p, expect_frames=n),
                  min_bytes=ctx.cfg["min_bytes"]["mp4"])
+    staging = ctx.p("media", "video", "candidates")
+    if staging.exists():
+        for leftover in staging.glob("*.mp4"):
+            leftover.unlink()
     rows = []
     for shot in shots:
-        f = ctx.p("media", "video", "candidates", f"{shot['id']}_scores.json")
+        f = _video_index_path(ctx, shot["id"])
         if f.exists():
-            rows += json.loads(f.read_text(encoding="utf-8"))["rows"]
+            idx = json.loads(f.read_text(encoding="utf-8"))
+            for c in idx["candidates"]:
+                rows.append({"shot": idx["shot"], "candidate": c["name"], "seed": idx["seed"],
+                             "score": c["score"], "motion": c["motion"], "sharpness": c["sharpness"],
+                             "pass": c["pass"], "reason": idx["reason"] if c["selected"] else (c["note"] or "not selected")})
     with open(ctx.p("docs", "scores.csv"), "w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=["shot", "candidate", "seed", "score", "motion", "sharpness", "pass", "reason"])
         w.writeheader()

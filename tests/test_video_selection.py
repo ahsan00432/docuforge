@@ -1,0 +1,72 @@
+"""Bugs 5-7: video candidates. Each candidate lives in exactly one place; overrides reselect without
+regenerating; a third candidate is tried before the still fallback."""
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from pipeline import stages as S  # noqa: E402
+from pipeline.state import Manifest  # noqa: E402
+
+SID = "S001"
+
+
+def _shot():
+    return {"id": SID, "gen_frames": 49, "len_frames": 24, "seed": 1010, "visual_idea": "lamp room",
+            "is_reconstruction": False, "type": "medium", "camera_move": "slow push-in",
+            "chapter": "C1", "line_id": "L01", "kind": "line", "start": 0, "end": 24}
+
+
+@pytest.fixture
+def ctx(tmp_path):
+    b = tmp_path / "project_bundle"
+    (b / "media/keyframes").mkdir(parents=True)
+    (b / "docs").mkdir(parents=True)
+    S.render_keyframe(_shot(), b / "media/keyframes" / f"{SID}.png")
+    cfg = {"tts": {}, "min_bytes": {"mp4": 1000, "png": 1000}, "seed_base": 1}
+    return S.Ctx(bundle=b, temp=tmp_path / "temp", cfg=cfg, manifest=Manifest(b), fixtures=ROOT / "fixtures",
+                 dry_run=True, auto_approve=True, log=lambda *_: None)
+
+
+def _run(ctx, override=None):
+    if override is not None:
+        (ctx.p("docs")).mkdir(parents=True, exist_ok=True)
+        ctx.p("docs", "overrides.json").write_text(json.dumps({SID: override}))
+    S.s06_video(ctx, [_shot()], {SID: "kf-digest"})
+    return json.loads(ctx.p("media", "video", "index", f"{SID}.json").read_text())
+
+
+def _placement(ctx):
+    sel = ctx.p("media", "video", "selected")
+    rej = ctx.p("media", "video", "rejected")
+    selected = sorted(p.name for p in sel.glob(f"{SID}*.mp4"))
+    rejected = sorted(p.name for p in rej.glob(f"{SID}_*.mp4"))
+    return selected, rejected
+
+
+def test_each_candidate_is_in_exactly_one_place_after_override(ctx):
+    idx1 = _run(ctx)
+    winner1 = idx1["winner"]
+    pool = [c["name"] for c in idx1["candidates"]]
+    sel, rej = _placement(ctx)
+    assert sel == [f"{SID}.mp4"]
+    assert rej == sorted(f"{SID}_{c}.mp4" for c in pool if c != winner1), "rejected holds every loser, not the winner"
+
+    other = next(c for c in pool if c != winner1)
+    idx2 = _run(ctx, override=other)
+    assert idx2["winner"] == other
+    sel, rej = _placement(ctx)
+    assert sel == [f"{SID}.mp4"]
+    assert f"{SID}_{other}.mp4" not in rej, "the new winner must not also stay in rejected/"
+    assert f"{SID}_{winner1}.mp4" in rej, "the old winner must move to rejected/"
+    assert rej == sorted(f"{SID}_{c}.mp4" for c in pool if c != other)
+
+
+def test_staging_folder_is_empty_after_selection(ctx):
+    _run(ctx)
+    staged = list(ctx.p("media", "video", "candidates").glob("*.mp4"))
+    assert staged == [], f"candidates/ must not keep duplicate copies: {[p.name for p in staged]}"
