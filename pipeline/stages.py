@@ -191,9 +191,29 @@ def s01_research(ctx: Ctx):
 REQUIRED_LINE_KEYS = {"id", "chapter", "text", "claim_ids", "visual_idea", "is_reconstruction"}
 
 
+def check_chapters(script: dict, cfg: dict):
+    """The script must have exactly the number of chapters config.yaml asks for."""
+    n = len(script["chapters"])
+    if n != cfg["chapters"]:
+        raise ValidationError(f"script has {n} chapters; config.yaml chapters is {cfg['chapters']}")
+
+
+def check_renderer_settings(cfg: dict):
+    """Settings the built-in renderer cannot change are checked, not silently ignored."""
+    if list(cfg["delivery"]) != [W, H]:
+        raise ValidationError(f"config delivery {cfg['delivery']} does not match the renderer's {W}x{H}")
+    if cfg["fps"] != timing.FPS:
+        raise ValidationError(f"config fps {cfg['fps']} does not match the timing grid ({timing.FPS} fps)")
+    if cfg["tts"]["sample_rate"] != SR:
+        raise ValidationError(f"config tts.sample_rate {cfg['tts']['sample_rate']} does not match {SR}")
+    if not 1 <= cfg["candidates_default"] <= cfg["candidates_max"] <= 3:
+        raise ValidationError("candidates need 1 <= candidates_default <= candidates_max <= 3 (three renderers)")
+
+
 def s02_script(ctx: Ctx, claims: dict):
     src = ctx.fixtures / "sample_script.json"
     script = json.loads(src.read_text(encoding="utf-8"))
+    check_chapters(script, ctx.cfg)
     chapter_ids = [c["id"] for c in script["chapters"]]
     seen = set()
     for ln in script["lines"]:
@@ -315,7 +335,8 @@ def s03_narration(ctx: Ctx, script: dict):
 
 # ---------------------------------------------------------------- stage 4: shots
 def s04_shots(ctx: Ctx, script: dict, durations: dict):
-    shots, starts = timing.build_plan(script["chapters"], script["lines"], durations)
+    shots, starts = timing.build_plan(script["chapters"], script["lines"], durations,
+                                      **timing.settings_from_config(ctx.cfg))
     total = timing.total_frames(shots)
     plan = {"shots": shots, "line_starts": starts, "total_frames": total}
 
@@ -416,14 +437,13 @@ def _generate_candidates(ctx: Ctx, ffmpeg, shot, kf):
     stage = ctx.p("media", "video", "candidates")
     stage.mkdir(parents=True, exist_ok=True)
     cands = []
-    for k in (1, 2):
+    default, maximum = ctx.cfg["candidates_default"], ctx.cfg["candidates_max"]
+    for k in range(1, maximum + 1):
+        if k > default and any(c["pass"] for c in cands):
+            break   # the extra candidates are only tried when the first ones all fail
         path = stage / f"{sid}_c{k}.mp4"
         render_candidate(ffmpeg, kf, path, n, k)
         cands.append(dict(_gate_candidate(path, n), name=f"c{k}"))
-    if not any(c["pass"] for c in cands):
-        path = stage / f"{sid}_c3.mp4"
-        render_candidate(ffmpeg, kf, path, n, 3)
-        cands.append(dict(_gate_candidate(path, n), name="c3"))
     max_sharp = max([c["sharp"] for c in cands] + [0.0]) or 1.0
     for c in cands:
         c["score"] = _score(c, max_sharp) if c["pass"] else 0.0
@@ -763,10 +783,15 @@ def s11_package(ctx: Ctx, script: dict, claims: dict):
     steps = ctx.manifest.steps
     nr = sorted(k for k, v in steps.items() if v.get("status") == "needs_review")
     stubs = "\n".join(f"- **{k}**: {v}" for k, v in STUB_NOTES.items())
+    models = "\n".join(f"- {k}: " + (", ".join(f"{a} {b}" for a, b in v.items()) if isinstance(v, dict) else v)
+                       for k, v in ctx.cfg["models"].items())
     flags = "\n".join(f"- [{s}] {m}" for s, m in ctx.flags) or "- none"
     qa_md = f"""# QA report
 
 Mode: {'DRY RUN (CPU stubs, auto-approved gates)' if ctx.dry_run else 'real run'}
+
+## Configured models (config.yaml; only the CPU stubs ran in this build)
+{models}
 
 ## Stub backends in this build (NOT real model output)
 {stubs}
@@ -885,6 +910,7 @@ def load_bundle_state(ctx: Ctx):
 
 # ---------------------------------------------------------------- orchestration
 def run_all(ctx: Ctx):
+    check_renderer_settings(ctx.cfg)
     ctx.manifest.data["built_root"] = str(ctx.bundle)
     claims = s01_research(ctx)
     script = s02_script(ctx, claims)

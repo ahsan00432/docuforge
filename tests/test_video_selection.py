@@ -27,7 +27,9 @@ def ctx(tmp_path):
     (b / "media/keyframes").mkdir(parents=True)
     (b / "docs").mkdir(parents=True)
     S.render_keyframe(_shot(), b / "media/keyframes" / f"{SID}.png")
-    cfg = {"tts": {}, "min_bytes": {"mp4": 1000, "png": 1000, "json": 2}, "seed_base": 1}
+    # Same candidate settings as config.yaml (the test checks behaviour, not these values).
+    cfg = {"tts": {}, "min_bytes": {"mp4": 1000, "png": 1000, "json": 2}, "seed_base": 1,
+           "candidates_default": 2, "candidates_max": 3}
     return S.Ctx(bundle=b, temp=tmp_path / "temp", cfg=cfg, manifest=Manifest(b), fixtures=ROOT / "fixtures",
                  dry_run=True, auto_approve=True, log=lambda *_: None)
 

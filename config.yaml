@@ -1,29 +1,28 @@
 # DocuForge configuration (spec section 2).
-# REQUIRED from the user before a real run: topic, language, sources, length.
-# A --dry-run uses built-in fixtures and does not need them.
+# REQUIRED from the user before a real run: topic, language, sources, length_minutes.
+# A dry-run uses built-in fixtures and does not need them.
+# Every key below is read by the code (tests/test_config_usage.py enforces this).
 
 topic: null              # REQUIRED
 language: null           # REQUIRED: en | hi | ur
 sources: []              # REQUIRED: files or URLs; facts may only come from these
-length_minutes: null     # REQUIRED (spec target: 60-70 seconds per shot plan)
+length_minutes: null     # REQUIRED
 
-style: documentary
-narrator_led: true
-lip_sync: false
-chapters: 3
-target_shots: 18
-target_seconds: [60, 70]
+chapters: 3              # must equal the number of chapters in the script (checked)
+target_seconds: [60, 70] # runtime target; a flag is raised outside this range
 
-aspect: "16:9"
-fps: 24
+# Delivery is fixed by the renderer; these are checked against the build, not changed by config.
 delivery: [1920, 1080]
-gen_resolution: [848, 480]   # model's 480p preset (to be confirmed per model card)
+fps: 24
 
-max_shot_sec: 4.0
-line_pad_sec: 0.5
-handle_sec: 0.5
-silent_shot_sec: 3.0
+# Shot plan (seconds). Used by timing.build_plan.
+max_shot_sec: 4.0        # longest single shot
+line_pad_sec: 0.5        # breathing room after each narration line
+handle_sec: 0.5          # extra media before and after each shot (video model frame rule)
+silent_shot_sec: 3.0     # establishing and detail inserts
 
+# Video candidates per shot. Renders the first `candidates_default`; tries up to `candidates_max`
+# (at most 3 renderers) only when all of the first ones fail; then the still fallback.
 candidates_default: 2
 candidates_max: 3
 
@@ -33,13 +32,7 @@ tts:
   max_wer: 0.15
   min_rms: 0.005
   max_peak: 0.99
-  asr: "cpu/int8"
-  sample_rate: 48000
-
-vram_headroom_gb: 1.5
-session_limit_h: 12
-stop_margin_min: 45
-weekly_hours_left: null      # USER_SUPPLIED (about 30 h/week total)
+  sample_rate: 48000     # checked against the mixer's rate
 
 min_bytes:
   wav: 4000
@@ -48,10 +41,9 @@ min_bytes:
   json: 2
   xml: 500
 
-review_gates: [facts_and_script, visual_bible, candidates]
 seed_base: 1000
 
-# Candidate models (NOT verified on T4 in this build; see PROGRESS.md)
+# Candidate models (NOT verified on T4 in this build; see PROGRESS.md). Listed in the QA report.
 models:
   tts_en: {primary: "Kokoro-82M (Apache-2.0)", secondary: "Chatterbox Multilingual v3 (MIT, retired upstream)"}
   tts_hi: {primary: "Chatterbox Multilingual hi (MIT)", secondary: "Kokoro (hi voices, Apache-2.0)"}
