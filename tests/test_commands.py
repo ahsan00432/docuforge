@@ -85,11 +85,20 @@ def test_package_works_on_existing_bundle_and_verifies(copy_of):
     r = _run(["package", "--out", str(copy_of)])
     assert "Missing required inputs" not in r.stdout + r.stderr
     assert r.returncode == 0, r.stdout + r.stderr
+    # Unchanged contents: the existing archive is reused, no new version (item 8).
     after = sorted((copy_of / "releases").glob("*.zip"))
-    assert len(after) == len(before) + 1
+    assert after == before
     with zipfile.ZipFile(after[-1]) as z:
         assert z.testzip() is None
         assert "premiere/timeline.xml" in z.namelist()
+    # A changed release file gives a new, verified archive.
+    (copy_of / "project_bundle" / "docs" / "overrides.json").write_text('{"S001": "c2"}\n', encoding="utf-8")
+    r2 = _run(["package", "--out", str(copy_of)])
+    assert r2.returncode == 0, r2.stdout + r2.stderr
+    newest = sorted((copy_of / "releases").glob("*.zip"))[-1]
+    assert newest.name != before[-1].name
+    with zipfile.ZipFile(newest) as z:
+        assert z.testzip() is None
 
 
 def test_export_fails_clearly_when_a_selected_clip_is_missing(copy_of):

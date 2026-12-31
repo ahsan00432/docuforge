@@ -234,8 +234,12 @@ def test_archive_integrity_and_version(tmp_path):
     with zipfile.ZipFile(archive) as z:
         assert z.testzip() is None
         assert z.getinfo("docs/a.txt").compress_type == zipfile.ZIP_STORED
-    archive2, _ = package.make_archive(bundle, rel_dir)
-    assert archive2.name == "documentary_v02.zip"
+    # Unchanged contents: the same archive is reused (item 8). A changed file gives the next version.
+    archive2, rep2 = package.make_archive(bundle, rel_dir)
+    assert archive2 == archive and rep2["status"] == "unchanged"
+    (bundle / "docs" / "a.txt").write_text("changed")
+    archive3, _ = package.make_archive(bundle, rel_dir)
+    assert archive3.name == "documentary_v02.zip"
 
 
 def test_archive_detects_tampering(tmp_path):
