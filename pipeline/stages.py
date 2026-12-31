@@ -650,12 +650,17 @@ def _sound_arrays(ctx: Ctx, starts: dict, total: int):
     env = uniform_filter1d(np.abs(narr), size=SR // 4)
     gain = (1.0 - 0.75 * np.clip(env * 40, 0, 1)).astype(np.float32)   # duck 75% under narration
     music_d = music * gain
-    master = narr + music_d + amb
-    peak = float(np.max(np.abs(master))) or 1.0
+    raw = narr + music_d + amb
+    peak = float(np.max(np.abs(raw))) or 1.0
     target_rms = 10 ** (-20 / 20)
-    rms = float(np.sqrt(np.mean(master.astype(np.float64) ** 2))) or 1e-9
-    master = master * min(target_rms / rms, 0.95 / peak)
-    return {"narration_mix": narr, "music_ducked": music_d, "ambience": amb, "mix_master": master.astype(np.float32)}
+    rms = float(np.sqrt(np.mean(raw.astype(np.float64) ** 2))) or 1e-9
+    level = min(target_rms / rms, 0.95 / peak)   # one gain for the whole mix
+    # The stems carry the same gain as the master, so the timeline's stems sum to the preview mix.
+    stems = {"narration_mix": narr * level, "music_ducked": music_d * level, "ambience": amb * level}
+    master = stems["narration_mix"] + stems["music_ducked"] + stems["ambience"]
+    return {"narration_mix": stems["narration_mix"].astype(np.float32),
+            "music_ducked": stems["music_ducked"].astype(np.float32),
+            "ambience": stems["ambience"].astype(np.float32), "mix_master": master.astype(np.float32)}
 
 
 def s08_sound(ctx: Ctx, starts: dict, total: int, durations: dict):
@@ -752,13 +757,9 @@ def build_sequence(bundle, shots, starts, script, durations, total):
         v2.append({"id": f"v2_title_{ch['id']}", "name": ch["title"], "start": first["start"],
                    "end": first["start"] + 48, "in": 0, "out": 48, "media_frames": 48,
                    "path": p("media", "graphics", f"title_{ch['id']}.png"), "file_id": f"file_title_{ch['id']}"})
-    a1 = []
-    for ln in lines:
-        L = round(durations[ln["id"]] * timing.FPS)
-        st = starts[ln["id"]]
-        a1.append({"id": f"a1_{ln['id']}", "name": ln["id"], "start": st, "end": st + L, "in": 0, "out": L,
-                   "media_frames": L, "path": p("media", "audio", "narration", f"{ln['id']}.wav"),
-                   "file_id": f"file_nar_{ln['id']}"})
+    # Narration is the scaled narration stem for the whole timeline: the same level as the preview.
+    a1 = [{"id": "a1_narration", "name": "narration (mix)", "start": 0, "end": total, "in": 0, "out": total,
+           "media_frames": total, "path": p("media", "audio", "narration_mix.wav"), "file_id": "file_narration"}]
     a2 = [{"id": "a2_amb", "name": "ambience", "start": 0, "end": total, "in": 0, "out": total,
            "media_frames": total, "path": p("media", "audio", "ambience", "ambience.wav"), "file_id": "file_amb"}]
     a4 = [{"id": "a4_music", "name": "music (ducked)", "start": 0, "end": total, "in": 0, "out": total,
