@@ -1,0 +1,662 @@
+"""Pipeline stages (spec sections 5-12).
+
+Heavy GPU models are replaced by labelled CPU stubs in this build. Every stub is listed in the
+QA report, so a dry run can never be mistaken for a real generation. Every output goes through
+run_step, so a killed run resumes without broken files.
+"""
+import csv
+import json
+import shutil
+import subprocess
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import numpy as np
+import soundfile as sf
+from PIL import Image, ImageDraw, ImageFont
+from scipy.ndimage import uniform_filter1d
+
+from . import package as pkg
+from . import qa, timing, xml_export
+from .errors import GateRequired, ValidationError
+from .resources import find_bin
+from .state import Manifest, mark_status, run_step, save_json_atomic
+
+SR = 48000
+SPS = SR // timing.FPS            # samples per video frame (2000)
+W, H = 1920, 1080
+FONT_B = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+FONT_R = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+STUB_NOTES = {
+    "tts": "CPU stub TTS: sine tone, not speech. Real engines (Kokoro / Chatterbox) run on Kaggle GPU.",
+    "asr": "Simulated ASR: returns reference words; drops 2 words once for line L03 to exercise the retry loop.",
+    "keyframes": "Procedural gradient frames, not FLUX.2 images. No identity references generated.",
+    "video": "Ken-Burns zoompan from the keyframe (the spec's last-resort fallback), not HunyuanVideo. "
+             "Identity and prompt-match scores are fixed at 1.0.",
+    "upscale": "Real-ESRGAN upscale skipped. Clips are 1280x720; Premiere scales them to 1920x1080.",
+    "music": "Generated chord pad, not licensed music. Ambience is generated brown noise.",
+    "lufs": "Loudness is RMS-normalised only; LUFS not measured (no pyloudnorm).",
+    "text": "Hindi/Urdu text shaping not implemented (no raqm / arabic-reshaper). Only English is wired.",
+}
+
+
+@dataclass
+class Ctx:
+    bundle: Path
+    temp: Path
+    cfg: dict
+    manifest: Manifest
+    fixtures: Path
+    dry_run: bool
+    auto_approve: bool
+    log: object = print
+    flags: list = field(default_factory=list)
+
+    def p(self, *parts) -> Path:
+        return self.bundle.joinpath(*parts)
+
+    def flag(self, stage, msg):
+        self.flags.append((stage, msg))
+        self.log(f"[{stage}] {msg}")
+
+
+# ---------------------------------------------------------------- gates
+def gate(ctx: Ctx, name: str):
+    f = ctx.p("approvals", f"{name}.ok")
+    if f.exists():
+        return
+    if ctx.auto_approve and ctx.dry_run:
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text("AUTO-APPROVED (dry-run). This is not a human approval.\n", encoding="utf-8")
+        ctx.flag("gates", f"gate '{name}' auto-approved in dry-run (NOT a human approval)")
+        return
+    raise GateRequired(name)
+
+
+# ---------------------------------------------------------------- stage 1: research
+def s01_research(ctx: Ctx):
+    if not ctx.dry_run:
+        raise NotImplementedError("real source ingestion is not wired in this build; use dry-run")
+    src = ctx.fixtures / "sample_claims.json"
+    data = json.loads(src.read_text(encoding="utf-8"))
+    accepted, rejected = {}, []
+    for c in data["claims"]:
+        if c.get("claim") and c.get("source"):
+            accepted[c["id"]] = c
+        else:
+            rejected.append(c["id"])
+    if rejected:
+        ctx.flag("research", f"rejected claims with no source: {rejected}")
+    disputed = [c["id"] for c in accepted.values() if c.get("status") == "disputed"]
+    if disputed:
+        ctx.flag("research", f"disputed claims must not be stated as settled fact: {disputed}")
+
+    def produce(tmp):
+        save_json_atomic(tmp, {"claims": list(accepted.values()), "rejected": rejected})
+
+    run_step(ctx.manifest, "s01_research", [src.read_text(encoding="utf-8")],
+             ctx.p("docs", "claims.json"), produce, qa.validate_json, min_bytes=2)
+    lines = ["# Sources and claims", "", "| id | claim | source | location | confidence | status |", "|---|---|---|---|---|---|"]
+    for c in accepted.values():
+        lines.append(f"| {c['id']} | {c['claim']} | {c['source']} | {c.get('location','')} | {c.get('confidence','')} | {c.get('status','ok')} |")
+    ctx.p("docs").mkdir(parents=True, exist_ok=True)
+    (ctx.p("docs") / "sources.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return accepted
+
+
+# ---------------------------------------------------------------- stage 2: script + visual bible
+REQUIRED_LINE_KEYS = {"id", "chapter", "text", "claim_ids", "visual_idea", "is_reconstruction"}
+
+
+def s02_script(ctx: Ctx, claims: dict):
+    src = ctx.fixtures / "sample_script.json"
+    script = json.loads(src.read_text(encoding="utf-8"))
+    chapter_ids = [c["id"] for c in script["chapters"]]
+    seen = set()
+    for ln in script["lines"]:
+        missing = REQUIRED_LINE_KEYS - ln.keys()
+        if missing:
+            raise ValidationError(f"line {ln.get('id')} missing keys {sorted(missing)}")
+        if ln["id"] in seen:
+            raise ValidationError(f"duplicate line id {ln['id']}")
+        seen.add(ln["id"])
+        if ln["chapter"] not in chapter_ids:
+            raise ValidationError(f"{ln['id']} references unknown chapter {ln['chapter']}")
+        if not ln["text"].strip():
+            raise ValidationError(f"{ln['id']} has empty text")
+        for cid in ln["claim_ids"]:
+            if cid not in claims:
+                raise ValidationError(f"{ln['id']} cites unknown or rejected claim {cid}")
+            if claims[cid].get("status") == "disputed":
+                ctx.flag("script", f"{ln['id']} narrates disputed claim {cid}; review the wording")
+    if not any(ln["claim_ids"] for ln in script["lines"]):
+        raise ValidationError("script has no factual lines")
+
+    run_step(ctx.manifest, "s02_script", [script, sorted(claims)], ctx.p("docs", "script.json"),
+             lambda tmp: save_json_atomic(tmp, script), qa.validate_json, min_bytes=2)
+    return script
+
+
+def s02b_visual_bible(ctx: Ctx, script: dict):
+    vb = {
+        "palette": ["#0b1d2a", "#e0b872", "#6f8fa3"],
+        "lens": "35 mm equivalent, shallow depth of field",
+        "lighting": "low key; warm lamp light against blue dusk",
+        "grain": "fine film grain",
+        "environment_seeds": {"coast": 4101, "lamp_room": 4102},
+        "recurring_subjects": ["lighthouse tower", "lamp room", "ledger"],
+        "negative_prompt": "text, watermark, distorted anatomy, modern vehicles",
+    }
+    run_step(ctx.manifest, "s02b_visual_bible", [vb, script["title"]], ctx.p("docs", "visual_bible.json"),
+             lambda tmp: save_json_atomic(tmp, vb), qa.validate_json, min_bytes=2)
+    ctx.flag("visual_bible", "reference images for recurring subjects not generated; identity is not locked")
+    return vb
+
+
+# ---------------------------------------------------------------- stage 3: narration + speech QA
+def stub_tts(text: str, seed: int) -> np.ndarray:
+    rng = np.random.default_rng(seed)
+    words = len(qa.words_for_compare(text))
+    dur = max(0.8, words * 0.42)
+    t = np.arange(int(round(dur * SR))) / SR
+    f0 = 170 + rng.uniform(-15, 15)
+    sig = 0.2 * np.sin(2 * np.pi * f0 * t) * (0.6 + 0.4 * np.sin(2 * np.pi * 3.0 * t))
+    env = np.minimum(1.0, np.minimum(t, dur - t) / 0.02)
+    return (sig * env).astype(np.float32)
+
+
+def stub_asr(text: str, attempt: int, line_id: str):
+    words = qa.words_for_compare(text)
+    if attempt == 1 and line_id == "L03" and len(words) > 3:
+        return words[:-2]
+    return words
+
+
+def best_take(line_id, speech, idx, tts, seed_base):
+    ref = qa.words_for_compare(speech)
+    allowed = qa.allowed_errors(len(ref), tts["max_wer"])
+    best = None
+    attempts = []
+    for attempt in range(1, tts["max_attempts"] + 1):
+        seed = seed_base + idx * 100 + (attempt - 1) * tts["seed_step"]
+        wav = stub_tts(speech, seed)
+        hyp = stub_asr(speech, attempt, line_id)
+        errs = qa.word_errors(ref, hyp)
+        rms = float(np.sqrt(np.mean(wav.astype(np.float64) ** 2)))
+        peak = float(np.max(np.abs(wav)))
+        dur = len(wav) / SR
+        passed = errs <= allowed and rms >= tts["min_rms"] and peak < tts["max_peak"] and 0.3 < dur < 30
+        attempts.append({"attempt": attempt, "seed": seed, "errors": errs, "allowed": allowed, "pass": passed})
+        cand = (errs, -rms, wav, passed, seed)
+        if best is None or cand[0] < best[0]:
+            best = cand
+        if passed:
+            break
+    errs, _, wav, passed, seed = best
+    rec = {"speech_text": speech, "attempts": attempts, "chosen_seed": seed, "errors": errs,
+           "allowed": allowed, "status": "done" if passed else "needs_review", "duration": len(wav) / SR}
+    return wav, rec
+
+
+def s03_narration(ctx: Ctx, script: dict):
+    tts = ctx.cfg["tts"]
+    seed_base = ctx.cfg["seed_base"]
+    results = {}
+    for idx, ln in enumerate(script["lines"]):
+        speech = qa.normalize_for_speech(ln["text"])
+        out = ctx.p("media", "audio", "narration", f"{ln['id']}.wav")
+        key = f"s03_narration:{ln['id']}"
+
+        def produce(tmp, ln=ln, speech=speech, idx=idx):
+            wav, rec = best_take(ln["id"], speech, idx, tts, seed_base)
+            sf.write(tmp, wav, SR, format="WAV", subtype="FLOAT")
+            results[ln["id"]] = rec
+
+        run_step(ctx.manifest, key, [speech, idx, tts, seed_base], out, produce,
+                 lambda p: qa.validate_wav(p), min_bytes=ctx.cfg["min_bytes"]["wav"])
+        rec = results.get(ln["id"])
+        if rec and rec["status"] == "needs_review":
+            mark_status(ctx.manifest, key, "needs_review")
+            ctx.flag("narration", f"{ln['id']} failed speech QA after {len(rec['attempts'])} attempts; kept best take")
+        elif rec is None and ctx.manifest.steps[key].get("status") == "needs_review":
+            ctx.flag("narration", f"{ln['id']} needs review (cached)")
+    durations, report = {}, {}
+    for ln in script["lines"]:
+        info = sf.info(ctx.p("media", "audio", "narration", f"{ln['id']}.wav"))
+        durations[ln["id"]] = info.frames / info.samplerate
+        report[ln["id"]] = {"duration": durations[ln["id"]], **(results.get(ln["id"]) or {"cached": True})}
+    save_json_atomic(ctx.p("docs", "narration.json"), report)
+    return durations
+
+
+# ---------------------------------------------------------------- stage 4: shots
+def s04_shots(ctx: Ctx, script: dict, durations: dict):
+    shots, starts = timing.build_plan(script["chapters"], script["lines"], durations)
+    total = timing.total_frames(shots)
+    plan = {"shots": shots, "line_starts": starts, "total_frames": total}
+
+    run_step(ctx.manifest, "s04_shots", [durations, script], ctx.p("docs", "shot_plan.json"),
+             lambda tmp: save_json_atomic(tmp, plan), qa.validate_json, min_bytes=2)
+
+    fields = ["id", "kind", "chapter", "line_id", "start", "end", "len_frames", "gen_frames", "type",
+              "camera_move", "is_reconstruction"]
+    with open(ctx.p("docs", "shot_plan.csv"), "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=fields, extrasaction="ignore")
+        w.writeheader()
+        w.writerows(shots)
+    with open(ctx.p("docs", "timing.csv"), "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(["item", "start_frame", "end_frame", "start_tc", "end_tc"])
+        for s in shots:
+            w.writerow([s["id"], s["start"], s["end"], timing.srt_time(s["start"]), timing.srt_time(s["end"])])
+
+    runtime = total / timing.FPS
+    lo, hi = ctx.cfg["target_seconds"]
+    if not lo <= runtime <= hi:
+        ctx.flag("shots", f"runtime {runtime:.1f}s is outside the target {lo}-{hi}s")
+    return shots, starts, total
+
+
+# ---------------------------------------------------------------- stage 5: keyframes
+def render_keyframe(shot, path):
+    rng = np.random.default_rng(shot["seed"])
+    base = rng.integers(20, 90, size=3).astype(np.float32)
+    top = base + rng.integers(40, 90, size=3)
+    kw, kh = 1280, 720
+    y = np.linspace(0, 1, kh, dtype=np.float32)[:, None, None]
+    grad = top[None, None, :] * (1 - y) + base[None, None, :] * y
+    img = np.repeat(grad, kw, axis=1)
+    img = img + rng.normal(0, 2.5, (kh, kw, 1)).astype(np.float32)   # fine film grain (visual bible)
+    im = Image.fromarray(np.clip(img, 0, 255).astype(np.uint8), "RGB")
+    d = ImageDraw.Draw(im)
+    d.text((48, 48), f"{shot['id']}  {shot['visual_idea'][:60]}", font=ImageFont.truetype(FONT_R, 32), fill=(240, 230, 200))
+    im.save(path, format="PNG")
+
+
+def s05_keyframes(ctx: Ctx, shots, vb):
+    for shot in shots:
+        out = ctx.p("media", "keyframes", f"{shot['id']}.png")
+        run_step(ctx.manifest, f"s05_keyframe:{shot['id']}", [shot, vb], out,
+                 lambda tmp, s=shot: render_keyframe(s, tmp), qa.validate_png,
+                 min_bytes=ctx.cfg["min_bytes"]["png"])
+    ctx.flag("keyframes", STUB_NOTES["keyframes"])
+
+
+# ---------------------------------------------------------------- stage 6: video candidates
+def render_candidate(ffmpeg, img, out, n, variant):
+    if variant == 1:
+        z, x = "min(zoom+0.0010,1.25)", "iw/2-(iw/zoom/2)"
+    else:
+        z, x = "1.2", f"(iw-iw/zoom)*on/{n}"
+    y = "ih/2-(ih/zoom/2)"
+    vf = f"scale=2560:-2,zoompan=z='{z}':x='{x}':y='{y}':d={n}:s=1280x720:fps=24,format=yuv420p"
+    cmd = [ffmpeg, "-v", "error", "-y", "-loop", "1", "-i", str(img), "-vf", vf,
+           "-frames:v", str(n), "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+           "-pix_fmt", "yuv420p", str(out)]
+    subprocess.run(cmd, check=True, capture_output=True, text=True)
+
+
+def render_still(ffmpeg, img, out, n):
+    cmd = [ffmpeg, "-v", "error", "-y", "-loop", "1", "-i", str(img),
+           "-vf", "scale=1280:720,format=yuv420p,fps=24", "-frames:v", str(n),
+           "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p", str(out)]
+    subprocess.run(cmd, check=True, capture_output=True, text=True)
+
+
+def _overrides(ctx):
+    f = ctx.p("docs", "overrides.json")
+    return json.loads(f.read_text(encoding="utf-8")) if f.exists() else {}
+
+
+def s06_video(ctx: Ctx, shots, kf_hashes):
+    ffmpeg = find_bin("ffmpeg")
+    overrides = _overrides(ctx)
+    for shot in shots:
+        sid = shot["id"]
+        kf = ctx.p("media", "keyframes", f"{sid}.png")
+        out = ctx.p("media", "video", "selected", f"{sid}.mp4")
+        inputs = [kf_hashes[sid], shot["gen_frames"], shot["seed"], overrides.get(sid), "zoompan-v1"]
+
+        def produce(tmp, shot=shot, kf=kf, sid=sid):
+            cdir = ctx.p("media", "video", "candidates")
+            rdir = ctx.p("media", "video", "rejected")
+            cdir.mkdir(parents=True, exist_ok=True)
+            rdir.mkdir(parents=True, exist_ok=True)
+            n = shot["gen_frames"]
+            cands = []
+            for k in (1, 2):
+                cpath = cdir / f"{sid}_c{k}.mp4"
+                render_candidate(ffmpeg, kf, cpath, n, k)
+                if not qa.validate_video(cpath, expect_frames=n):
+                    continue
+                motion = qa.motion(cpath)
+                cands.append({"cand": f"c{k}", "path": cpath, "sharp": qa.sharpness(cpath),
+                              "motion": motion, "pass": motion > 1.0})
+            if cands:
+                max_sharp = max(c["sharp"] for c in cands) or 1.0
+                for c in cands:
+                    c["score"] = round(0.35 * 1.0 + 0.25 * min(1.0, c["motion"] / 10) + 0.25 * 1.0
+                                       + 0.15 * (c["sharp"] / max_sharp), 4)
+            passing = [c for c in cands if c["pass"]]
+            want = overrides.get(sid)
+            winner = next((c for c in passing if c["cand"] == want), None) if want else None
+            if winner is None and passing:
+                winner = max(passing, key=lambda c: c["score"])
+            if winner is None:
+                still = cdir / f"{sid}_still.mp4"
+                render_still(ffmpeg, kf, still, n)
+                if not qa.validate_video(still, expect_frames=n):
+                    raise ValidationError(f"{sid}: even the still fallback failed")
+                chosen_path, chosen_name, reason = still, "still", "no candidate passed; pan/zoom still used"
+            else:
+                chosen_path, chosen_name = winner["path"], winner["cand"]
+                reason = "override" if want == chosen_name else "highest passing score"
+            shutil.copyfile(chosen_path, tmp)
+            for c in cands:
+                if c is not winner:
+                    shutil.copyfile(c["path"], rdir / c["path"].name)
+            rows = [{"shot": sid, "candidate": c["cand"], "seed": shot["seed"],
+                     "score": c.get("score", ""), "motion": round(c["motion"], 3),
+                     "sharpness": round(c["sharp"], 2), "pass": c["pass"],
+                     "reason": reason if c is winner else "lower score or failed gate"} for c in cands]
+            if winner is None:
+                rows.append({"shot": sid, "candidate": "still", "seed": shot["seed"], "score": "",
+                             "motion": "", "sharpness": "", "pass": True, "reason": reason})
+            save_json_atomic(cdir / f"{sid}_scores.json", {"rows": rows, "chosen": chosen_name})
+            if winner is None:
+                ctx.flag("video", f"{sid}: no candidate passed; still fallback used (needs review)")
+
+        run_step(ctx.manifest, f"s06_video:{sid}", inputs, out, produce,
+                 lambda p, n=shot["gen_frames"]: qa.validate_video(p, expect_frames=n),
+                 min_bytes=ctx.cfg["min_bytes"]["mp4"])
+    rows = []
+    for shot in shots:
+        f = ctx.p("media", "video", "candidates", f"{shot['id']}_scores.json")
+        if f.exists():
+            rows += json.loads(f.read_text(encoding="utf-8"))["rows"]
+    with open(ctx.p("docs", "scores.csv"), "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=["shot", "candidate", "seed", "score", "motion", "sharpness", "pass", "reason"])
+        w.writeheader()
+        w.writerows(rows)
+    ctx.flag("video", STUB_NOTES["video"])
+    ctx.flag("video", STUB_NOTES["upscale"])
+
+
+# ---------------------------------------------------------------- stage 7: graphics
+def render_title(chapter, title, path):
+    im = Image.new("RGB", (W, H), (11, 29, 42))
+    d = ImageDraw.Draw(im)
+    d.text((W // 2, H // 2 - 40), chapter["title"], font=ImageFont.truetype(FONT_B, 96), fill=(224, 184, 114), anchor="mm")
+    d.text((W // 2, H // 2 + 60), title, font=ImageFont.truetype(FONT_R, 44), fill=(200, 210, 220), anchor="mm")
+    im.save(path, format="PNG")
+
+
+def render_label(path):
+    im = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    d = ImageDraw.Draw(im)
+    f = ImageFont.truetype(FONT_B, 36)
+    d.rounded_rectangle((60, H - 120, 60 + 520, H - 60), radius=12, fill=(0, 0, 0, 170))
+    d.text((90, H - 105), "AI RECONSTRUCTION", font=f, fill=(255, 255, 255, 255))
+    im.save(path, format="PNG")
+
+
+def s07_graphics(ctx: Ctx, script: dict):
+    title = script["title"]
+    for ch in script["chapters"]:
+        out = ctx.p("media", "graphics", f"title_{ch['id']}.png")
+        run_step(ctx.manifest, f"s07_title:{ch['id']}", [ch, title], out,
+                 lambda tmp, ch=ch: render_title(ch, title, tmp), qa.validate_png,
+                 min_bytes=ctx.cfg["min_bytes"]["png"])
+    out = ctx.p("media", "graphics", "label_ai_reconstruction.png")
+    run_step(ctx.manifest, "s07_label", ["AI RECONSTRUCTION", "v1"], out, render_label,
+             lambda p: Image.open(p).size == (W, H), min_bytes=1000)
+    ctx.flag("graphics", STUB_NOTES["text"])
+
+
+# ---------------------------------------------------------------- stage 8: sound
+def _sound_arrays(ctx: Ctx, starts: dict, total: int):
+    n = total * SPS
+    narr = np.zeros(n, dtype=np.float32)
+    for ln_id, start in starts.items():
+        data, _ = sf.read(ctx.p("media", "audio", "narration", f"{ln_id}.wav"), dtype="float32")
+        s0 = start * SPS
+        L = min(len(data), n - s0)
+        narr[s0:s0 + L] += data[:L]
+    rng = np.random.default_rng(7)
+    brown = np.cumsum(rng.normal(0, 1, n))
+    brown -= np.linspace(brown[0], brown[-1], n)
+    amb = (brown / np.max(np.abs(brown)) * 0.03).astype(np.float32)
+    t = np.arange(n, dtype=np.float32) / SR
+    fade = np.minimum(1.0, np.minimum(t, t[-1] - t) / 2.0)
+    lfo = 0.8 + 0.2 * np.sin(2 * np.pi * 0.05 * t)
+    music = (0.04 * (np.sin(2 * np.pi * 110 * t) + 0.7 * np.sin(2 * np.pi * 165 * t) + 0.5 * np.sin(2 * np.pi * 220 * t))
+             * fade * lfo).astype(np.float32)
+    env = uniform_filter1d(np.abs(narr), size=SR // 4)
+    gain = (1.0 - 0.75 * np.clip(env * 40, 0, 1)).astype(np.float32)   # duck 75% under narration
+    music_d = music * gain
+    master = narr + music_d + amb
+    peak = float(np.max(np.abs(master))) or 1.0
+    target_rms = 10 ** (-20 / 20)
+    rms = float(np.sqrt(np.mean(master.astype(np.float64) ** 2))) or 1e-9
+    master = master * min(target_rms / rms, 0.95 / peak)
+    return {"narration_mix": narr, "music_ducked": music_d, "ambience": amb, "mix_master": master.astype(np.float32)}
+
+
+def s08_sound(ctx: Ctx, starts: dict, total: int, durations: dict):
+    arrays = None
+    for name in ("narration_mix", "music_ducked", "ambience", "mix_master"):
+        out = ctx.p("media", "audio", {"narration_mix": "narration_mix.wav", "music_ducked": "music/music_ducked.wav",
+                                       "ambience": "ambience/ambience.wav", "mix_master": "mix_master.wav"}[name])
+
+        def produce(tmp, name=name):
+            nonlocal arrays
+            if arrays is None:
+                arrays = _sound_arrays(ctx, starts, total)
+            sf.write(tmp, arrays[name], SR, format="WAV", subtype="FLOAT")
+
+        run_step(ctx.manifest, f"s08_sound:{name}", [name, total, starts, durations], out, produce,
+                 lambda p: qa.validate_wav(p), min_bytes=ctx.cfg["min_bytes"]["wav"])
+    # Audit: every narration line audible, music present, silent gaps reported.
+    audit = {"lines": {}, "music_rms": None, "silent_gaps_s": []}
+    music, _ = sf.read(ctx.p("media", "audio", "music", "music_ducked.wav"), dtype="float32")
+    audit["music_rms"] = float(np.sqrt(np.mean(music.astype(np.float64) ** 2)))
+    if audit["music_rms"] < 1e-4:
+        raise ValidationError("audio audit: music is missing")
+    narr, _ = sf.read(ctx.p("media", "audio", "narration_mix.wav"), dtype="float32")
+    for ln_id, start in starts.items():
+        seg = narr[start * SPS:start * SPS + int(durations[ln_id] * SR)]
+        r = float(np.sqrt(np.mean(seg.astype(np.float64) ** 2))) if seg.size else 0.0
+        audit["lines"][ln_id] = {"rms": r, "audible": r >= ctx.cfg["tts"]["min_rms"]}
+        if not audit["lines"][ln_id]["audible"]:
+            raise ValidationError(f"audio audit: {ln_id} is not audible")
+    quiet = np.abs(narr) < 1e-4
+    run_len, run_start = 0, 0
+    for i, q in enumerate(quiet[::SPS]):   # frame-resolution scan
+        if q:
+            if run_len == 0:
+                run_start = i
+            run_len += 1
+        else:
+            if run_len / timing.FPS >= 2.0:
+                audit["silent_gaps_s"].append([round(run_start / timing.FPS, 2), round(run_len / timing.FPS, 2)])
+            run_len = 0
+    save_json_atomic(ctx.p("docs", "audio_audit.json"), audit)
+    ctx.flag("sound", STUB_NOTES["music"])
+    ctx.flag("sound", STUB_NOTES["lufs"])
+
+
+# ---------------------------------------------------------------- stage 9: finish (preview)
+def s09_finish(ctx: Ctx, shots, total: int):
+    ffmpeg = find_bin("ffmpeg")
+    listfile = ctx.temp / "concat.txt"
+    listfile.parent.mkdir(parents=True, exist_ok=True)
+    lines = []
+    for s in shots:
+        path = ctx.p("media", "video", "selected", f"{s['id']}.mp4").resolve()
+        lines += [f"file '{path}'", f"inpoint 0", f"outpoint {s['len_frames'] / timing.FPS:.6f}"]
+    listfile.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    master = ctx.p("media", "audio", "mix_master.wav")
+    out = ctx.bundle / "preview.mp4"
+
+    def produce(tmp):
+        cmd = [ffmpeg, "-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", str(listfile),
+               "-i", str(master), "-map", "0:v", "-map", "1:a",
+               "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-r", "24", "-pix_fmt", "yuv420p",
+               "-s", "1920x1080", "-c:a", "aac", "-b:a", "192k", "-shortest", "-t", f"{total / timing.FPS:.6f}",
+               "-movflags", "+faststart", str(tmp)]
+        subprocess.run(cmd, check=True, capture_output=True, text=True)
+
+    run_step(ctx.manifest, "s09_finish:preview", [total, [s["id"] for s in shots]], out, produce,
+             lambda p: qa.validate_video(p), min_bytes=ctx.cfg["min_bytes"]["mp4"])
+
+
+# ---------------------------------------------------------------- stage 10: export
+def s10_export(ctx: Ctx, shots, starts, script, durations, total):
+    lines = script["lines"]
+    chapters = script["chapters"]
+    v1, v2 = [], []
+    for s in shots:
+        v1.append({"id": f"v1_{s['id']}", "name": s["id"], "start": s["start"], "end": s["end"],
+                   "in": 0, "out": s["len_frames"], "media_frames": s["gen_frames"],
+                   "path": ctx.p("media", "video", "selected", f"{s['id']}.mp4"), "file_id": f"file_{s['id']}"})
+        if s["is_reconstruction"]:
+            v2.append({"id": f"v2_lbl_{s['id']}", "name": "AI reconstruction", "start": s["start"], "end": s["end"],
+                       "in": 0, "out": s["len_frames"], "media_frames": s["len_frames"],
+                       "path": ctx.p("media", "graphics", "label_ai_reconstruction.png"), "file_id": "file_label"})
+    for ch in chapters:
+        first = next(s for s in shots if s["chapter"] == ch["id"])
+        v2.append({"id": f"v2_title_{ch['id']}", "name": ch["title"], "start": first["start"],
+                   "end": first["start"] + 48, "in": 0, "out": 48, "media_frames": 48,
+                   "path": ctx.p("media", "graphics", f"title_{ch['id']}.png"), "file_id": f"file_title_{ch['id']}"})
+    a1, subs = [], []
+    for ln in lines:
+        L = round(durations[ln["id"]] * timing.FPS)
+        st = starts[ln["id"]]
+        a1.append({"id": f"a1_{ln['id']}", "name": ln["id"], "start": st, "end": st + L, "in": 0, "out": L,
+                   "media_frames": L, "path": ctx.p("media", "audio", "narration", f"{ln['id']}.wav"),
+                   "file_id": f"file_nar_{ln['id']}"})
+        subs.append((st, st + L, ln["text"]))
+    a2 = [{"id": "a2_amb", "name": "ambience", "start": 0, "end": total, "in": 0, "out": total,
+           "media_frames": total, "path": ctx.p("media", "audio", "ambience", "ambience.wav"), "file_id": "file_amb"}]
+    a4 = [{"id": "a4_music", "name": "music (ducked)", "start": 0, "end": total, "in": 0, "out": total,
+           "media_frames": total, "path": ctx.p("media", "audio", "music", "music_ducked.wav"), "file_id": "file_music"}]
+    seq = {"name": script["title"], "total_frames": total,
+           "video": {"V1": v1, "V2": v2}, "audio": {"A1": a1, "A2": a2, "A4": a4}}
+
+    tl = ctx.p("premiere", "timeline.xml")
+
+    def produce(tmp):
+        xml_export.write_timeline(seq, tmp)
+
+    def validate(p):
+        xml_export.validate_timeline(p, seq, total)
+        return True
+
+    run_step(ctx.manifest, "s10_export:timeline", [seq], tl, produce, validate,
+             min_bytes=ctx.cfg["min_bytes"]["xml"])
+    run_step(ctx.manifest, "s10_export:srt", [subs], ctx.p("premiere", "subtitles.srt"),
+             lambda tmp: xml_export.write_srt(subs, tmp), lambda p: p.stat().st_size > 10, min_bytes=2)
+    fix = ctx.p("premiere", "fix_paths.py")
+    fix.write_text(xml_export.FIX_PATHS_PY, encoding="utf-8")
+    ctx.manifest.data["built_root"] = str(ctx.bundle)
+    ctx.manifest.save()
+
+
+# ---------------------------------------------------------------- stage 11: package
+def s11_package(ctx: Ctx, script: dict, claims: dict):
+    steps = ctx.manifest.steps
+    nr = sorted(k for k, v in steps.items() if v.get("status") == "needs_review")
+    stubs = "\n".join(f"- **{k}**: {v}" for k, v in STUB_NOTES.items())
+    flags = "\n".join(f"- [{s}] {m}" for s, m in ctx.flags) or "- none"
+    qa_md = f"""# QA report
+
+Mode: {'DRY RUN (CPU stubs, auto-approved gates)' if ctx.dry_run else 'real run'}
+
+## Stub backends in this build (NOT real model output)
+{stubs}
+
+## Flags
+{flags}
+
+## Needs review
+{chr(10).join('- ' + k for k in nr) or '- none'}
+
+## Validations run
+- JSON schema for claims and script; every cited claim exists and is sourced
+- WER allowance and speech levels for every narration line (spec 7)
+- Shot formula and frame rule (spec 8), resume hashes (spec 3)
+- Media: ffprobe + full decode for every video; PNG not-blank checks
+- Timeline: XML parses, every pathurl exists, no overlaps, in/out inside media, duration within 1 frame
+- Archive: CRC test, file list, SHA-256 per file
+"""
+    (ctx.p("docs", "qa_report.md")).write_text(qa_md, encoding="utf-8")
+    (ctx.p("docs", "licenses.md")).write_text("""# Licenses
+
+Dry-run assets are generated locally by the stubs in pipeline/stages.py (no third-party media).
+
+Candidate models (not run in this build):
+- Kokoro-82M: Apache-2.0 (weights and code)
+- Chatterbox Multilingual v3: MIT code and weights; upstream retired Aug 2026; outputs not watermarked
+  in the ONNX builds; clone only voices you have rights to
+- FLUX.2 klein 4B: Apache-2.0
+- HunyuanVideo 1.5: Tencent Hunyuan Community License; does NOT apply in the EU, UK or South Korea
+- Wan 2.2 TI2V-5B: Apache-2.0 (fallback; 24 GB VRAM floor)
+- Real-ESRGAN: BSD-3-Clause (ncnn build MIT)
+- faster-whisper / Whisper large-v3-turbo: MIT
+- piper-voice-ur-fasih (Urdu candidate): MIT, trained on a dataset whose terms need review
+""", encoding="utf-8")
+    (ctx.p("docs", "overrides.json")).write_text("{}\n", encoding="utf-8") if not ctx.p("docs", "overrides.json").exists() else None
+    (ctx.bundle / "README.txt").write_text("""DOCUMENTARY PACKAGE
+
+1. Extract the whole archive (keep folder structure).
+2. Run fix_paths.py (needs Python):  python premiere/fix_paths.py "<full path to project_bundle>"
+   Or relink media in Premiere when it asks.
+3. In Premiere Pro 2024: File > Import > premiere/timeline.xml
+4. Import premiere/subtitles.srt and drag it to the timeline.
+5. Colour grade, check titles, then Save As (.prproj).
+
+Check docs/qa_report.md before publishing. Items marked as stubs are placeholders.
+""", encoding="utf-8")
+    _contact_sheet(ctx)
+    save_json_atomic(ctx.p("logs", "flags.json"), ctx.flags)
+    archive, report = pkg.make_archive(ctx.bundle, ctx.bundle.parent / "releases")
+    return archive, report
+
+
+def _contact_sheet(ctx: Ctx):
+    files = sorted((ctx.p("media", "keyframes")).glob("*.png"))
+    if not files:
+        return
+    cols, tw, th = 4, 320, 180
+    rows = (len(files) + cols - 1) // cols
+    sheet = Image.new("RGB", (cols * tw, rows * (th + 24)), (20, 20, 20))
+    d = ImageDraw.Draw(sheet)
+    f = ImageFont.truetype(FONT_R, 16)
+    for i, p in enumerate(files):
+        with Image.open(p) as im:
+            t = im.convert("RGB").resize((tw, th))
+        x, y = (i % cols) * tw, (i // cols) * (th + 24)
+        sheet.paste(t, (x, y))
+        d.text((x + 6, y + th + 3), p.stem, font=f, fill=(230, 230, 230))
+    sheet.save(ctx.bundle / "contact_sheet.jpg", format="JPEG", quality=88)
+
+
+# ---------------------------------------------------------------- orchestration
+def run_all(ctx: Ctx):
+    ctx.manifest.data["built_root"] = str(ctx.bundle)
+    claims = s01_research(ctx)
+    script = s02_script(ctx, claims)
+    gate(ctx, "facts_and_script")
+    vb = s02b_visual_bible(ctx, script)
+    gate(ctx, "visual_bible")
+    durations = s03_narration(ctx, script)
+    shots, starts, total = s04_shots(ctx, script, durations)
+    s05_keyframes(ctx, shots, vb)
+    kf_hashes = {s["id"]: ctx.manifest.steps[f"s05_keyframe:{s['id']}"]["hash"] for s in shots}
+    s06_video(ctx, shots, kf_hashes)
+    gate(ctx, "candidates")
+    s07_graphics(ctx, script)
+    s08_sound(ctx, starts, total, durations)
+    s09_finish(ctx, shots, total)
+    s10_export(ctx, shots, starts, script, durations, total)
+    return s11_package(ctx, script, claims)

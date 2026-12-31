@@ -1,0 +1,11 @@
+{
+  "_note": "DRY-RUN FIXTURE. These sources are placeholders for testing the pipeline. Replace with real CONFIG.sources for a real film.",
+  "claims": [
+    {"id": "C01", "claim": "The lighthouse was built in 1868 on a rocky headland.", "source": "fixture://dry-run/source-a", "location": "p.1", "confidence": 0.9},
+    {"id": "C02", "claim": "Its lamp was lit every night for 101 years.", "source": "fixture://dry-run/source-a", "location": "p.2", "confidence": 0.8},
+    {"id": "C03", "claim": "Keepers logged the weather at dawn and dusk.", "source": "fixture://dry-run/source-b", "location": "ch.3", "confidence": 0.7},
+    {"id": "C04", "claim": "A storm in 1969 damaged the outer wall; repairs cost 3.5 percent of the budget.", "source": "fixture://dry-run/source-b", "location": "ch.4", "confidence": 0.6, "status": "disputed"},
+    {"id": "C05", "claim": "The light was automated in 1995.", "source": "fixture://dry-run/source-c", "location": "p.9", "confidence": 0.9},
+    {"id": "C06", "claim": "", "source": "", "location": "", "confidence": 0.5}
+  ]
+}

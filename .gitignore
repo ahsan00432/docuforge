@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+out/
+pipe_out/
+.tmp/
+*.tmp
+*.mp4
+*.wav
+*.png
+*.zip
+*.rar
+.env

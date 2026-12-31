@@ -1,0 +1,62 @@
+# DocuForge configuration (spec section 2).
+# REQUIRED from the user before a real run: topic, language, sources, length.
+# A --dry-run uses built-in fixtures and does not need them.
+
+topic: null              # REQUIRED
+language: null           # REQUIRED: en | hi | ur
+sources: []              # REQUIRED: files or URLs; facts may only come from these
+length_minutes: null     # REQUIRED (spec target: 60-70 seconds per shot plan)
+
+style: documentary
+narrator_led: true
+lip_sync: false
+chapters: 3
+target_shots: 18
+target_seconds: [60, 70]
+
+aspect: "16:9"
+fps: 24
+delivery: [1920, 1080]
+gen_resolution: [848, 480]   # model's 480p preset (to be confirmed per model card)
+
+max_shot_sec: 4.0
+line_pad_sec: 0.5
+handle_sec: 0.5
+silent_shot_sec: 3.0
+
+candidates_default: 2
+candidates_max: 3
+
+tts:
+  max_attempts: 5
+  seed_step: 17
+  max_wer: 0.15
+  min_rms: 0.005
+  max_peak: 0.99
+  asr: "cpu/int8"
+  sample_rate: 48000
+
+vram_headroom_gb: 1.5
+session_limit_h: 12
+stop_margin_min: 45
+weekly_hours_left: null      # USER_SUPPLIED (about 30 h/week total)
+
+min_bytes:
+  wav: 4000
+  png: 10000
+  mp4: 50000
+  json: 2
+  xml: 500
+
+review_gates: [facts_and_script, visual_bible, candidates]
+seed_base: 1000
+
+# Candidate models (NOT verified on T4 in this build; see PROGRESS.md)
+models:
+  tts_en: {primary: "Kokoro-82M (Apache-2.0)", secondary: "Chatterbox Multilingual v3 (MIT, retired upstream)"}
+  tts_hi: {primary: "Chatterbox Multilingual hi (MIT)", secondary: "Kokoro (hi voices, Apache-2.0)"}
+  tts_ur: {status: "NOT VERIFIED", candidates: ["piper-voice-ur-fasih (MIT)", "user recording"]}
+  keyframes: "FLUX.2 klein 4B (Apache-2.0, ~13 GB VRAM, tight on T4)"
+  video: "HunyuanVideo 1.5 480p I2V step-distilled (license excludes EU/UK/KR); fallback Wan 2.2 TI2V-5B (24 GB floor, does not fit T4 unquantized)"
+  upscale: "Real-ESRGAN x4plus (BSD-3-Clause)"
+  asr: "faster-whisper large-v3-turbo (MIT), cpu int8"
