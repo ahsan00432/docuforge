@@ -36,7 +36,7 @@ STUB_NOTES = {
     "keyframes": "Procedural gradient frames, not FLUX.2 images. No identity references generated.",
     "video": "Ken-Burns zoompan from the keyframe (the spec's last-resort fallback), not HunyuanVideo. "
              "Identity and prompt-match scores are fixed at 1.0.",
-    "upscale": "Real-ESRGAN upscale skipped. Clips are 1280x720; Premiere scales them to 1920x1080.",
+    "upscale": "Real-ESRGAN upscale skipped. Clips are rendered at 1920x1080 by ffmpeg from 1280x720 keyframes (no AI upscaling).",
     "music": "Generated chord pad, not licensed music. Ambience is generated brown noise.",
     "lufs": "Loudness is RMS-normalised only; LUFS not measured (no pyloudnorm).",
     "text": "Hindi/Urdu text shaping not implemented (no raqm / arabic-reshaper). Only English is wired.",
@@ -375,7 +375,7 @@ def render_candidate(ffmpeg, img, out, n, variant):
     else:
         z, x = "min(zoom+0.0005,1.12)", "iw/2-(iw/zoom/2)"
     y = "ih/2-(ih/zoom/2)"
-    vf = f"scale=2560:-2,zoompan=z='{z}':x='{x}':y='{y}':d={n}:s=1280x720:fps=24,format=yuv420p"
+    vf = f"scale=2560:-2,zoompan=z='{z}':x='{x}':y='{y}':d={n}:s=1920x1080:fps=24,format=yuv420p"
     cmd = [ffmpeg, "-v", "error", "-y", "-loop", "1", "-i", str(img), "-vf", vf,
            "-frames:v", str(n), "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
            "-pix_fmt", "yuv420p", str(out)]
@@ -384,7 +384,7 @@ def render_candidate(ffmpeg, img, out, n, variant):
 
 def render_still(ffmpeg, img, out, n):
     cmd = [ffmpeg, "-v", "error", "-y", "-loop", "1", "-i", str(img),
-           "-vf", "scale=1280:720,format=yuv420p,fps=24", "-frames:v", str(n),
+           "-vf", "scale=1920:1080,format=yuv420p,fps=24", "-frames:v", str(n),
            "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p", str(out)]
     subprocess.run(cmd, check=True, capture_output=True, text=True)
 
@@ -403,7 +403,7 @@ def _score(c, max_sharp):
 
 
 def _gate_candidate(path, n):
-    if not qa.validate_video(path, expect_frames=n):
+    if not qa.validate_video(path, expect_frames=n, expect_size=OUT_SIZE):
         return {"path": path, "pass": False, "motion": 0.0, "sharp": 0.0, "reason": "failed decode or frame-count gate"}
     motion = qa.motion(path)
     return {"path": path, "pass": motion > 1.0, "motion": motion, "sharp": qa.sharpness(path),
@@ -430,7 +430,7 @@ def _generate_candidates(ctx: Ctx, ffmpeg, shot, kf):
     if not any(c["pass"] for c in cands):
         still = stage / f"{sid}_still.mp4"
         render_still(ffmpeg, kf, still, n)
-        if not qa.validate_video(still, expect_frames=n):
+        if not qa.validate_video(still, expect_frames=n, expect_size=OUT_SIZE):
             raise ValidationError(f"{sid}: even the still fallback failed")
         cands.append({"name": "still", "path": still, "pass": True, "motion": 0.0, "sharp": 0.0, "score": 0.0,
                       "reason": "fallback: no generated candidate passed"})
@@ -448,7 +448,8 @@ def _choose_winner(ctx: Ctx, sid, cands, want):
     return best["name"], ("fallback still" if best["name"] == "still" else "highest passing score")
 
 
-VIDEO_VERSION = "zoompan-v2-3cand"   # bump when the candidate renderer or its scoring changes
+OUT_SIZE = (1920, 1080)        # timeline size; clips are rendered at this size
+VIDEO_VERSION = "zoompan-v3-1080p"   # bump when the candidate renderer or its scoring changes
 
 
 def _placement_path(ctx: Ctx, sid):
@@ -540,7 +541,8 @@ def s06_video(ctx: Ctx, shots, kf_hashes):
         winner, reason = select_candidate(ctx, sid, idx, overrides.get(sid))
         if reason == "fallback still":
             ctx.flag("video", f"{sid}: no candidate passed; still fallback used (needs review)")
-        if not qa.validate_video(ctx.p("media", "video", "selected", f"{sid}.mp4"), expect_frames=shot["gen_frames"]):
+        if not qa.validate_video(ctx.p("media", "video", "selected", f"{sid}.mp4"),
+                                 expect_frames=shot["gen_frames"], expect_size=OUT_SIZE):
             raise ValidationError(f"{sid}: selected clip failed validation")
         ctx.manifest.steps[f"s06_select:{sid}"] = {
             "hash": sha256_of(gen_inputs, overrides.get(sid), winner), "status": "done",
@@ -696,7 +698,7 @@ def s09_finish(ctx: Ctx, shots, total: int):
         subprocess.run(cmd, check=True, capture_output=True, text=True)
 
     run_step(ctx.manifest, "s09_finish:preview", finish_inputs(ctx, shots, total), out, produce,
-             lambda p: qa.validate_video(p), min_bytes=ctx.cfg["min_bytes"]["mp4"])
+             lambda p: qa.validate_video(p, expect_size=OUT_SIZE), min_bytes=ctx.cfg["min_bytes"]["mp4"])
 
 
 # ---------------------------------------------------------------- stage 10: export

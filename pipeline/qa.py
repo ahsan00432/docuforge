@@ -136,11 +136,13 @@ def video_frames(path):
             "height": int(s.get("height", 0)), "codec": s.get("codec_name"), "fps": s.get("r_frame_rate")}
 
 
-def validate_video(path, expect_frames=None) -> bool:
+def validate_video(path, expect_frames=None, expect_size=None) -> bool:
     info = video_frames(path)
     if not info or info["frames"] <= 0:
         return False
     if expect_frames is not None and info["frames"] != expect_frames:
+        return False
+    if expect_size is not None and (info["width"], info["height"]) != tuple(expect_size):
         return False
     # Full decode check: a truncated or corrupt file fails here.
     r = subprocess.run([find_bin("ffmpeg"), "-v", "error", "-i", str(path), "-f", "null", "-"],
