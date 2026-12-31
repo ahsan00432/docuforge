@@ -27,7 +27,7 @@ def ctx(tmp_path):
     (b / "media/keyframes").mkdir(parents=True)
     (b / "docs").mkdir(parents=True)
     S.render_keyframe(_shot(), b / "media/keyframes" / f"{SID}.png")
-    cfg = {"tts": {}, "min_bytes": {"mp4": 1000, "png": 1000}, "seed_base": 1}
+    cfg = {"tts": {}, "min_bytes": {"mp4": 1000, "png": 1000, "json": 2}, "seed_base": 1}
     return S.Ctx(bundle=b, temp=tmp_path / "temp", cfg=cfg, manifest=Manifest(b), fixtures=ROOT / "fixtures",
                  dry_run=True, auto_approve=True, log=lambda *_: None)
 
@@ -37,7 +37,9 @@ def _run(ctx, override=None):
         (ctx.p("docs")).mkdir(parents=True, exist_ok=True)
         ctx.p("docs", "overrides.json").write_text(json.dumps({SID: override}))
     S.s06_video(ctx, [_shot()], {SID: "kf-digest"})
-    return json.loads(ctx.p("media", "video", "index", f"{SID}.json").read_text())
+    idx = json.loads(ctx.p("media", "video", "index", f"{SID}.json").read_text())
+    placed = json.loads(ctx.p("media", "video", "index", f"{SID}.placement.json").read_text())
+    return {"winner": placed["placed"], "candidates": idx["candidates"]}
 
 
 def _placement(ctx):
@@ -70,3 +72,34 @@ def test_staging_folder_is_empty_after_selection(ctx):
     _run(ctx)
     staged = list(ctx.p("media", "video", "candidates").glob("*.mp4"))
     assert staged == [], f"candidates/ must not keep duplicate copies: {[p.name for p in staged]}"
+
+
+def _digest(p):
+    import hashlib
+    return hashlib.sha256(p.read_bytes()).hexdigest() if p.exists() else None
+
+
+def test_override_reselects_without_regenerating(ctx, monkeypatch):
+    idx1 = _run(ctx)
+    other = next(c["name"] for c in idx1["candidates"] if c["name"] != idx1["winner"])
+    before = _digest(ctx.p("media", "video", "selected", f"{SID}.mp4"))
+
+    rendered = []
+    real = S.render_candidate
+    monkeypatch.setattr(S, "render_candidate", lambda *a, **k: (rendered.append(a[2]), real(*a, **k))[1])
+    idx2 = _run(ctx, override=other)
+
+    assert rendered == [], f"an override must only reselect; it re-rendered {rendered}"
+    assert idx2["winner"] == other
+    assert _digest(ctx.p("media", "video", "selected", f"{SID}.mp4")) != before, "selected/ must change"
+    manifest = json.loads(ctx.p("project_manifest.json").read_text())
+    assert manifest["steps"][f"s06_gen:{SID}"]["status"] == "done"
+
+
+def test_changing_the_shot_inputs_does_regenerate(ctx, monkeypatch):
+    _run(ctx)
+    rendered = []
+    real = S.render_candidate
+    monkeypatch.setattr(S, "render_candidate", lambda *a, **k: (rendered.append(a[2]), real(*a, **k))[1])
+    S.s06_video(ctx, [dict(_shot(), seed=2020)], {SID: "kf-digest"})
+    assert rendered, "a changed seed is a real input change and must regenerate"

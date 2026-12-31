@@ -23,7 +23,7 @@ from . import package as pkg
 from . import qa, timing, xml_export
 from .errors import GateRequired, ValidationError
 from .resources import find_bin
-from .state import Manifest, mark_status, run_step, save_json_atomic
+from .state import Manifest, mark_status, run_step, save_json_atomic, sha256_of
 
 SR = 48000
 SPS = SR // timing.FPS            # samples per video frame (2000)
@@ -440,57 +440,121 @@ def _choose_winner(ctx: Ctx, sid, cands, want):
     return best["name"], ("fallback still" if best["name"] == "still" else "highest passing score")
 
 
-def _place_candidates(ctx: Ctx, sid, cands, winner, selected_tmp):
-    """Each candidate ends up in exactly one place: the winner in selected/, the rest in rejected/."""
+VIDEO_VERSION = "zoompan-v1"   # bump when the candidate renderer or its scoring changes
+
+
+def _placement_path(ctx: Ctx, sid):
+    return ctx.p("media", "video", "index", f"{sid}.placement.json")
+
+
+def _clear_shot_outputs(ctx: Ctx, sid):
+    """Generation resets a shot: its old selection and candidate pool are removed."""
+    sel = ctx.p("media", "video", "selected", f"{sid}.mp4")
+    if sel.exists():
+        sel.unlink()
+    rej = ctx.p("media", "video", "rejected")
+    if rej.exists():
+        for old in rej.glob(f"{sid}_*.mp4"):
+            old.unlink()
+    if _placement_path(ctx, sid).exists():
+        _placement_path(ctx, sid).unlink()
+
+
+def _stash_pool(ctx: Ctx, sid, cands):
+    """Every generated candidate goes to rejected/ under its name. Selection moves the winner out."""
     rej = ctx.p("media", "video", "rejected")
     rej.mkdir(parents=True, exist_ok=True)
-    for old in rej.glob(f"{sid}_*.mp4"):
-        old.unlink()
     for c in cands:
-        if c["name"] == winner:
-            os.replace(c["path"], selected_tmp)
-        else:
-            os.replace(c["path"], rej / f"{sid}_{c['name']}.mp4")
+        os.replace(c["path"], rej / f"{sid}_{c['name']}.mp4")
+
+
+def select_candidate(ctx: Ctx, sid, idx, want):
+    """Make the winner the only file in selected/ for this shot. Moves files; never renders.
+
+    Idempotent and safe to interrupt: the displaced winner goes back to rejected/ first, then the new
+    winner moves into selected/. The placement record is saved after each move.
+    """
+    cands = idx["candidates"]
+    winner, reason = _choose_winner(ctx, sid, cands, want)
+    place_file = _placement_path(ctx, sid)
+    place = json.loads(place_file.read_text(encoding="utf-8")) if place_file.exists() else {"placed": None}
+    sel = ctx.p("media", "video", "selected", f"{sid}.mp4")
+    rej = ctx.p("media", "video", "rejected")
+
+    if place.get("placed") == winner and sel.exists():
+        place["reason"] = reason
+        save_json_atomic(place_file, place)
+        return winner, reason
+    if place.get("placed") == winner and not sel.exists():
+        raise ValidationError(f"{sid}: {winner} is recorded as selected but selected/ is empty; regenerate the shot")
+
+    if place.get("placed") and sel.exists():
+        rej.mkdir(parents=True, exist_ok=True)
+        os.replace(sel, rej / f"{sid}_{place['placed']}.mp4")
+        place["placed"] = None
+        save_json_atomic(place_file, place)
+
+    src = rej / f"{sid}_{winner}.mp4"
+    if not src.exists():
+        raise ValidationError(f"{sid}: candidate {winner} is missing from rejected/; regenerate the shot")
+    sel.parent.mkdir(parents=True, exist_ok=True)
+    os.replace(src, sel)
+    place = {"placed": winner, "reason": reason}
+    save_json_atomic(place_file, place)
+    return winner, reason
 
 
 def s06_video(ctx: Ctx, shots, kf_hashes):
+    """Two steps per shot. Generation keys only on its real inputs, so an override never re-renders.
+    Selection then moves files to match the override (or the automatic choice)."""
     ffmpeg = find_bin("ffmpeg")
     overrides = _overrides(ctx)
     for shot in shots:
         sid = shot["id"]
         kf = ctx.p("media", "keyframes", f"{sid}.png")
-        out = ctx.p("media", "video", "selected", f"{sid}.mp4")
-        inputs = [kf_hashes[sid], shot["gen_frames"], shot["seed"], overrides.get(sid), "zoompan-v1"]
+        gen_out = _video_index_path(ctx, sid)
+        gen_inputs = [kf_hashes[sid], shot["gen_frames"], shot["seed"], VIDEO_VERSION]
 
         def produce(tmp, shot=shot, kf=kf, sid=sid):
+            _clear_shot_outputs(ctx, sid)
             cands = _generate_candidates(ctx, ffmpeg, shot, kf)
-            winner, reason = _choose_winner(ctx, sid, cands, overrides.get(sid))
-            _place_candidates(ctx, sid, cands, winner, tmp)
-            if reason == "fallback still":
-                ctx.flag("video", f"{sid}: no candidate passed; still fallback used (needs review)")
-            save_json_atomic(_video_index_path(ctx, sid), {
-                "shot": sid, "seed": shot["seed"], "winner": winner, "reason": reason,
-                "candidates": [{"name": c["name"], "pass": c["pass"], "score": c.get("score", ""),
+            _stash_pool(ctx, sid, cands)
+            save_json_atomic(tmp, {
+                "shot": sid, "seed": shot["seed"],
+                "candidates": [{"name": c["name"], "pass": c["pass"], "score": c.get("score", 0.0),
                                 "motion": round(c["motion"], 3), "sharpness": round(c["sharp"], 2),
-                                "note": c["reason"], "selected": c["name"] == winner} for c in cands],
+                                "note": c["reason"]} for c in cands],
             })
 
-        run_step(ctx.manifest, f"s06_video:{sid}", inputs, out, produce,
-                 lambda p, n=shot["gen_frames"]: qa.validate_video(p, expect_frames=n),
-                 min_bytes=ctx.cfg["min_bytes"]["mp4"])
+        run_step(ctx.manifest, f"s06_gen:{sid}", gen_inputs, gen_out, produce,
+                 qa.validate_json, min_bytes=ctx.cfg["min_bytes"]["json"])
+        idx = json.loads(gen_out.read_text(encoding="utf-8"))
+        winner, reason = select_candidate(ctx, sid, idx, overrides.get(sid))
+        if reason == "fallback still":
+            ctx.flag("video", f"{sid}: no candidate passed; still fallback used (needs review)")
+        if not qa.validate_video(ctx.p("media", "video", "selected", f"{sid}.mp4"), expect_frames=shot["gen_frames"]):
+            raise ValidationError(f"{sid}: selected clip failed validation")
+        ctx.manifest.steps[f"s06_select:{sid}"] = {
+            "hash": sha256_of(gen_inputs, overrides.get(sid), winner), "status": "done",
+            "path": f"media/video/selected/{sid}.mp4"}
+        ctx.manifest.save()
     staging = ctx.p("media", "video", "candidates")
     if staging.exists():
         for leftover in staging.glob("*.mp4"):
             leftover.unlink()
     rows = []
     for shot in shots:
-        f = _video_index_path(ctx, shot["id"])
-        if f.exists():
-            idx = json.loads(f.read_text(encoding="utf-8"))
-            for c in idx["candidates"]:
-                rows.append({"shot": idx["shot"], "candidate": c["name"], "seed": idx["seed"],
-                             "score": c["score"], "motion": c["motion"], "sharpness": c["sharpness"],
-                             "pass": c["pass"], "reason": idx["reason"] if c["selected"] else (c["note"] or "not selected")})
+        sid = shot["id"]
+        f = _video_index_path(ctx, sid)
+        if not f.exists():
+            continue
+        idx = json.loads(f.read_text(encoding="utf-8"))
+        place = json.loads(_placement_path(ctx, sid).read_text(encoding="utf-8"))
+        for c in idx["candidates"]:
+            chosen = c["name"] == place["placed"]
+            rows.append({"shot": sid, "candidate": c["name"], "seed": idx["seed"], "score": c["score"],
+                         "motion": c["motion"], "sharpness": c["sharpness"], "pass": c["pass"],
+                         "reason": place["reason"] if chosen else (c["note"] or "not selected")})
     with open(ctx.p("docs", "scores.csv"), "w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=["shot", "candidate", "seed", "score", "motion", "sharpness", "pass", "reason"])
         w.writeheader()
