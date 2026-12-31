@@ -120,8 +120,11 @@ def validate_png(path, min_std=5.0) -> bool:
         with Image.open(path) as im:
             im.verify()
         with Image.open(path) as im:
-            arr = np.asarray(im.convert("L"), dtype=np.float32)
-        return float(arr.std()) >= min_std   # not blank or flat
+            rgba = np.asarray(im.convert("RGBA"), dtype=np.float32)
+        if rgba[..., 3].max() == 0:          # fully transparent: nothing to show
+            return False
+        gray = rgba[..., :3].mean(axis=2)
+        return float(gray.std()) >= min_std   # not blank or flat
     except Exception:
         return False
 

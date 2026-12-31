@@ -575,10 +575,15 @@ def s06_video(ctx: Ctx, shots, kf_hashes):
 
 # ---------------------------------------------------------------- stage 7: graphics
 def render_title(chapter, title, path):
-    im = Image.new("RGB", (W, H), (11, 29, 42))
+    """Transparent title card: only the text is drawn, so the footage underneath stays visible."""
+    im = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     d = ImageDraw.Draw(im)
-    d.text((W // 2, H // 2 - 40), chapter["title"], font=ImageFont.truetype(FONT_B, 96), fill=(224, 184, 114), anchor="mm")
-    d.text((W // 2, H // 2 + 60), title, font=ImageFont.truetype(FONT_R, 44), fill=(200, 210, 220), anchor="mm")
+    big, small = ImageFont.truetype(FONT_B, 96), ImageFont.truetype(FONT_R, 44)
+    for dx, dy in ((4, 4), (2, 2)):   # soft shadow for legibility over bright footage
+        d.text((W // 2 + dx, H // 2 - 40 + dy), chapter["title"], font=big, fill=(0, 0, 0, 170), anchor="mm")
+        d.text((W // 2 + dx, H // 2 + 60 + dy), title, font=small, fill=(0, 0, 0, 170), anchor="mm")
+    d.text((W // 2, H // 2 - 40), chapter["title"], font=big, fill=(224, 184, 114, 255), anchor="mm")
+    d.text((W // 2, H // 2 + 60), title, font=small, fill=(200, 210, 220, 255), anchor="mm")
     im.save(path, format="PNG")
 
 
