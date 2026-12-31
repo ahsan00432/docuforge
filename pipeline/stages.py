@@ -187,12 +187,13 @@ def best_take(line_id, speech, idx, tts, seed_base):
         dur = len(wav) / SR
         passed = errs <= allowed and rms >= tts["min_rms"] and peak < tts["max_peak"] and 0.3 < dur < 30
         attempts.append({"attempt": attempt, "seed": seed, "errors": errs, "allowed": allowed, "pass": passed})
-        cand = (errs, -rms, wav, passed, seed)
-        if best is None or cand[0] < best[0]:
-            best = cand
+        # A passing take always outranks a failing one; among equals, fewer word errors then louder wins.
+        rank = (0 if passed else 1, errs, -rms)
+        if best is None or rank < best[0]:
+            best = (rank, errs, wav, passed, seed)
         if passed:
             break
-    errs, _, wav, passed, seed = best
+    _, errs, wav, passed, seed = best
     rec = {"speech_text": speech, "attempts": attempts, "chosen_seed": seed, "errors": errs,
            "allowed": allowed, "status": "done" if passed else "needs_review", "duration": len(wav) / SR}
     return wav, rec
