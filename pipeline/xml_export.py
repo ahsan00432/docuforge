@@ -132,6 +132,12 @@ def validate_timeline(xml_path, seq: dict, expected_total_frames: int, tolerance
         p = _paths.from_uri(ci.text)
         if not Path(p).exists():
             problems.append(f"missing media: {p}")
+    durations = {}
+    for f in root.iter("file"):
+        durations.setdefault(f.get("id"), set()).add(f.findtext("duration"))
+    for fid, ds in sorted(durations.items()):
+        if len(ds) > 1:
+            problems.append(f"file {fid} has conflicting durations {sorted(ds)}")
     seq_dur = int(root.find("sequence/duration").text)
     if abs(seq_dur - expected_total_frames) > tolerance:
         problems.append(f"sequence duration {seq_dur} != timing total {expected_total_frames}")

@@ -727,37 +727,51 @@ def s09_finish(ctx: Ctx, shots, total: int):
 
 
 # ---------------------------------------------------------------- stage 10: export
-def s10_export(ctx: Ctx, shots, starts, script, durations, total):
+def build_sequence(bundle, shots, starts, script, durations, total):
+    """The sequence as xml_export needs it: V1 shots, V2 titles and AI-reconstruction labels,
+    A1 narration, A2 ambience, A4 music. Clips that share a file all agree on its length."""
+    def p(*parts):
+        return Path(bundle).joinpath(*parts)
+
     lines = script["lines"]
     chapters = script["chapters"]
+    # One shared label file for every reconstruction shot: its length is the longest shot, so every
+    # clip is a window into the same file and the file has one duration in timeline.xml.
+    label_frames = max(s["len_frames"] for s in shots)
     v1, v2 = [], []
     for s in shots:
         v1.append({"id": f"v1_{s['id']}", "name": s["id"], "start": s["start"], "end": s["end"],
                    "in": 0, "out": s["len_frames"], "media_frames": s["gen_frames"],
-                   "path": ctx.p("media", "video", "selected", f"{s['id']}.mp4"), "file_id": f"file_{s['id']}"})
+                   "path": p("media", "video", "selected", f"{s['id']}.mp4"), "file_id": f"file_{s['id']}"})
         if s["is_reconstruction"]:
             v2.append({"id": f"v2_lbl_{s['id']}", "name": "AI reconstruction", "start": s["start"], "end": s["end"],
-                       "in": 0, "out": s["len_frames"], "media_frames": s["len_frames"],
-                       "path": ctx.p("media", "graphics", "label_ai_reconstruction.png"), "file_id": "file_label"})
+                       "in": 0, "out": s["len_frames"], "media_frames": label_frames,
+                       "path": p("media", "graphics", "label_ai_reconstruction.png"), "file_id": "file_label"})
     for ch in chapters:
         first = next(s for s in shots if s["chapter"] == ch["id"])
         v2.append({"id": f"v2_title_{ch['id']}", "name": ch["title"], "start": first["start"],
                    "end": first["start"] + 48, "in": 0, "out": 48, "media_frames": 48,
-                   "path": ctx.p("media", "graphics", f"title_{ch['id']}.png"), "file_id": f"file_title_{ch['id']}"})
-    a1, subs = [], []
+                   "path": p("media", "graphics", f"title_{ch['id']}.png"), "file_id": f"file_title_{ch['id']}"})
+    a1 = []
     for ln in lines:
         L = round(durations[ln["id"]] * timing.FPS)
         st = starts[ln["id"]]
         a1.append({"id": f"a1_{ln['id']}", "name": ln["id"], "start": st, "end": st + L, "in": 0, "out": L,
-                   "media_frames": L, "path": ctx.p("media", "audio", "narration", f"{ln['id']}.wav"),
+                   "media_frames": L, "path": p("media", "audio", "narration", f"{ln['id']}.wav"),
                    "file_id": f"file_nar_{ln['id']}"})
-        subs.append((st, st + L, ln["text"]))
     a2 = [{"id": "a2_amb", "name": "ambience", "start": 0, "end": total, "in": 0, "out": total,
-           "media_frames": total, "path": ctx.p("media", "audio", "ambience", "ambience.wav"), "file_id": "file_amb"}]
+           "media_frames": total, "path": p("media", "audio", "ambience", "ambience.wav"), "file_id": "file_amb"}]
     a4 = [{"id": "a4_music", "name": "music (ducked)", "start": 0, "end": total, "in": 0, "out": total,
-           "media_frames": total, "path": ctx.p("media", "audio", "music", "music_ducked.wav"), "file_id": "file_music"}]
-    seq = {"name": script["title"], "total_frames": total,
-           "video": {"V1": v1, "V2": v2}, "audio": {"A1": a1, "A2": a2, "A4": a4}}
+           "media_frames": total, "path": p("media", "audio", "music", "music_ducked.wav"), "file_id": "file_music"}]
+    return {"name": script["title"], "total_frames": total,
+            "video": {"V1": v1, "V2": v2}, "audio": {"A1": a1, "A2": a2, "A4": a4}}
+
+
+def s10_export(ctx: Ctx, shots, starts, script, durations, total):
+    lines = script["lines"]
+    seq = build_sequence(ctx.bundle, shots, starts, script, durations, total)
+    subs = [(starts[ln["id"]], starts[ln["id"]] + round(durations[ln["id"]] * timing.FPS), ln["text"])
+            for ln in lines]
 
     tl = ctx.p("premiere", "timeline.xml")
 
