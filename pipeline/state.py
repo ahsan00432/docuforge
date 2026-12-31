@@ -6,7 +6,7 @@ from pathlib import Path
 
 from .errors import ValidationError
 
-CODE_VERSION = "0.1.0"
+CODE_VERSION = "0.2.0"  # bump when any step's output logic changes, so cached outputs are rebuilt
 
 
 def sha256_of(*parts) -> str:

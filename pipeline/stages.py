@@ -5,6 +5,7 @@ QA report, so a dry run can never be mistaken for a real generation. Every outpu
 run_step, so a killed run resumes without broken files.
 """
 import csv
+import hashlib
 import json
 import shutil
 import subprocess
@@ -58,6 +59,38 @@ class Ctx:
     def flag(self, stage, msg):
         self.flags.append((stage, msg))
         self.log(f"[{stage}] {msg}")
+
+
+# ---------------------------------------------------------------- content dependencies
+def file_digest(path) -> str:
+    """SHA-256 of a file's bytes. Steps that read media key on this, so a changed file re-runs them."""
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def finish_inputs(ctx: "Ctx", shots, total):
+    """Inputs for the preview: frame count, shot order, every selected clip, and the audio mix."""
+    clips = {s["id"]: file_digest(ctx.p("media", "video", "selected", f"{s['id']}.mp4")) for s in shots}
+    return [total, [s["id"] for s in shots], clips, file_digest(ctx.p("media", "audio", "mix_master.wav"))]
+
+
+def sound_inputs(ctx: "Ctx", name, starts, total, durations):
+    """Inputs for the sound mix: timing plus the content of every narration file it mixes."""
+    narr = {lid: file_digest(ctx.p("media", "audio", "narration", f"{lid}.wav")) for lid in starts}
+    return [name, total, starts, durations, narr]
+
+
+def export_inputs(ctx: "Ctx", seq):
+    """Inputs for the timeline and SRT: the sequence plus the content of every file it references."""
+    contents = {}
+    for tracks in (seq["video"], seq["audio"]):
+        for clips in tracks.values():
+            for c in clips:
+                contents[c["id"]] = file_digest(c["path"])
+    return [seq, contents]
 
 
 # ---------------------------------------------------------------- gates
@@ -455,7 +488,7 @@ def s08_sound(ctx: Ctx, starts: dict, total: int, durations: dict):
                 arrays = _sound_arrays(ctx, starts, total)
             sf.write(tmp, arrays[name], SR, format="WAV", subtype="FLOAT")
 
-        run_step(ctx.manifest, f"s08_sound:{name}", [name, total, starts, durations], out, produce,
+        run_step(ctx.manifest, f"s08_sound:{name}", sound_inputs(ctx, name, starts, total, durations), out, produce,
                  lambda p: qa.validate_wav(p), min_bytes=ctx.cfg["min_bytes"]["wav"])
     # Audit: every narration line audible, music present, silent gaps reported.
     audit = {"lines": {}, "music_rms": None, "silent_gaps_s": []}
@@ -507,7 +540,7 @@ def s09_finish(ctx: Ctx, shots, total: int):
                "-movflags", "+faststart", str(tmp)]
         subprocess.run(cmd, check=True, capture_output=True, text=True)
 
-    run_step(ctx.manifest, "s09_finish:preview", [total, [s["id"] for s in shots]], out, produce,
+    run_step(ctx.manifest, "s09_finish:preview", finish_inputs(ctx, shots, total), out, produce,
              lambda p: qa.validate_video(p), min_bytes=ctx.cfg["min_bytes"]["mp4"])
 
 
@@ -553,9 +586,9 @@ def s10_export(ctx: Ctx, shots, starts, script, durations, total):
         xml_export.validate_timeline(p, seq, total)
         return True
 
-    run_step(ctx.manifest, "s10_export:timeline", [seq], tl, produce, validate,
+    run_step(ctx.manifest, "s10_export:timeline", export_inputs(ctx, seq), tl, produce, validate,
              min_bytes=ctx.cfg["min_bytes"]["xml"])
-    run_step(ctx.manifest, "s10_export:srt", [subs], ctx.p("premiere", "subtitles.srt"),
+    run_step(ctx.manifest, "s10_export:srt", [subs, export_inputs(ctx, seq)], ctx.p("premiere", "subtitles.srt"),
              lambda tmp: xml_export.write_srt(subs, tmp), lambda p: p.stat().st_size > 10, min_bytes=2)
     fix = ctx.p("premiere", "fix_paths.py")
     fix.write_text(xml_export.fix_paths_script(), encoding="utf-8")
