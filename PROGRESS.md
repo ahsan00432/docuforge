@@ -1,105 +1,63 @@
 # PROGRESS
 
-Updated: 2026-12-31T12:30:04
-Status: packaged
-Note: archive documentary_v01.zip
+This file is maintained by hand. Runs write their status to `<out>/project_bundle/logs/PROGRESS.md`, not here.
 
-## Done (93)
-- s01_research
-- s02_script
-- s02b_visual_bible
-- s03_narration:L01
-- s03_narration:L02
-- s03_narration:L03
-- s03_narration:L04
-- s03_narration:L05
-- s03_narration:L06
-- s03_narration:L07
-- s03_narration:L08
-- s03_narration:L09
-- s04_shots
-- s05_keyframe:S001
-- s05_keyframe:S002
-- s05_keyframe:S003
-- s05_keyframe:S004
-- s05_keyframe:S005
-- s05_keyframe:S006
-- s05_keyframe:S007
-- s05_keyframe:S008
-- s05_keyframe:S009
-- s05_keyframe:S010
-- s05_keyframe:S011
-- s05_keyframe:S012
-- s05_keyframe:S013
-- s05_keyframe:S014
-- s05_keyframe:S015
-- s05_keyframe:S016
-- s05_keyframe:S017
-- s05_keyframe:S018
-- s05_keyframe:S019
-- s05_keyframe:S020
-- s05_keyframe:S021
-- s05_keyframe:S022
-- s05_keyframe:S023
-- s06_gen:S001
-- s06_gen:S002
-- s06_gen:S003
-- s06_gen:S004
-- s06_gen:S005
-- s06_gen:S006
-- s06_gen:S007
-- s06_gen:S008
-- s06_gen:S009
-- s06_gen:S010
-- s06_gen:S011
-- s06_gen:S012
-- s06_gen:S013
-- s06_gen:S014
-- s06_gen:S015
-- s06_gen:S016
-- s06_gen:S017
-- s06_gen:S018
-- s06_gen:S019
-- s06_gen:S020
-- s06_gen:S021
-- s06_gen:S022
-- s06_gen:S023
-- s06_select:S001
-- s06_select:S002
-- s06_select:S003
-- s06_select:S004
-- s06_select:S005
-- s06_select:S006
-- s06_select:S007
-- s06_select:S008
-- s06_select:S009
-- s06_select:S010
-- s06_select:S011
-- s06_select:S012
-- s06_select:S013
-- s06_select:S014
-- s06_select:S015
-- s06_select:S016
-- s06_select:S017
-- s06_select:S018
-- s06_select:S019
-- s06_select:S020
-- s06_select:S021
-- s06_select:S022
-- s06_select:S023
-- s07_label
-- s07_title:C1
-- s07_title:C2
-- s07_title:C3
-- s08_sound:ambience
-- s08_sound:mix_master
-- s08_sound:music_ducked
-- s08_sound:narration_mix
-- s09_finish:preview
-- s10_export:srt
-- s10_export:timeline
+Last updated: 2026-12-31 (local, Asia/Karachi), after commit `b006be8`.
 
-## Needs review (0)
+## Status
+
+- Dry run (CPU, stub models): works. Fresh run exits 0 in about 3.5 minutes. A second run with no changes exits 0 in about 15 seconds and creates no new archive.
+- Full test suite: 133 passed at `b006be8` (about 5 minutes).
+- Remote `origin/main` is at `7421788`. Commits after that are local and not pushed.
+
+## Done
+
+Bug-fix pass (earlier commits):
+- Bug 1 `6ff25a3`: fix_paths.py keeps Windows and POSIX media paths working after moves.
+- Bug 2 `ffbef60`: best_take: a passing take always beats a failing one.
+- Bug 3 `4025622`: preview, sound mix and export are keyed on the content they read.
+- Bug 4 `554df59`: approvals cover the exact content reviewed.
+- Bug 5 `c8a0417`: each video candidate is in exactly one place after an override.
+- Bug 6 `7d4fb7b`: overrides reselect; they never regenerate candidates.
+- Bug 7 `5a7dbde`: a third candidate is tried before the still fallback.
+- Bug 9 `c7dabbf`: chapter titles are transparent PNGs.
+- Bug 10 `7421788`: export and package work on existing bundles.
+- Not mapped to a bug number: `5893018` (clips rendered at 1920x1080 and QA note corrected).
+- Bug 8: not described yet (see Unverified).
+- `c6d87d3`: runs no longer modify the tracked PROGRESS.md.
+
+Current 9-item fix pass:
+- Item 6: pinned `requirements.txt` (`0cff8a1`).
+- Item 2: config.yaml values used for shots and candidates; unused keys removed (`56c4f86`).
+- Item 5: subtitles wrapped to 2 lines of at most 42 characters (`2b06f47`).
+- Item 1: XML audio stems match the preview mix level (`2b119c1`).
+- Item 3: one duration for the shared AI-reconstruction label file (`bd14655`).
+- Item 8: a new archive only when contents change; newest two kept (`229122a`).
+- Item 4: cross dissolves, dip to black, fades, with handles checked (`b006be8`). Preview built in small ffmpeg runs; the single-run version was killed on this 2 GB machine.
+- Item 7: runs and tests do not modify the tracked PROGRESS.md (`c6d87d3`, tests in `tests/test_progress_file.py` and `tests/test_commands.py`).
+- Item 9: README.md rewritten to match what runs (this commit).
+
+Second-run stability (in `b006be8`):
+- narration.json keeps take records on a cache hit.
+- docs/overrides.json is created before the first gate.
+- A matching dry-run approval logs the same gate message.
+
+## Failing
+
+- None in the test suite.
+
+## Unverified
+
+- Premiere Pro 2024 import of `premiere/timeline.xml`. Needs a manual test.
+- Hindi and Urdu: not implemented. Urdu TTS is not verified.
+- GPU models (TTS, keyframes, video, upscaling): not run here. Need Kaggle T4.
+- Real source ingestion: not implemented. Dry run uses fixtures only.
+- Bug 8: no description was given. Ask the user whether it is in the 9-item list.
+- Skip evidence for the second run is timing-based and the unchanged archive; there is no per-step skip log.
 
 ## Next
-- resume after the pending gate, or run the next milestone in PROGRESS.md
+
+1. Ask the user to test the Premiere import.
+2. Ask the user to describe bug 8.
+3. Decide whether to push the local commits (`origin/main` is at `7421788`). Not pushed without the user's request.
+4. Milestones on Kaggle: keyframes, TTS, video candidates, with the same gates.
