@@ -837,6 +837,52 @@ def _contact_sheet(ctx: Ctx):
     sheet.save(ctx.bundle / "contact_sheet.jpg", format="JPEG", quality=88)
 
 
+# ---------------------------------------------------------------- existing bundles (export / package)
+EXPORT_FILES = [("project_manifest.json",), ("docs", "script.json"), ("docs", "shot_plan.json"),
+                ("docs", "narration.json"), ("media", "audio", "mix_master.wav"),
+                ("media", "audio", "ambience", "ambience.wav"), ("media", "audio", "music", "music_ducked.wav"),
+                ("media", "graphics", "label_ai_reconstruction.png")]
+PACKAGE_FILES = [("premiere", "timeline.xml"), ("premiere", "subtitles.srt"), ("premiere", "fix_paths.py"),
+                 ("preview.mp4",), ("docs", "shot_plan.csv"), ("docs", "timing.csv"), ("docs", "scores.csv")]
+
+
+def bundle_problems(ctx: Ctx, command: str):
+    """Everything `command` needs from an existing bundle. Returns the missing relative paths."""
+    b = ctx.bundle
+    needed = [tuple(p) for p in EXPORT_FILES] if command == "export" else [tuple(p) for p in PACKAGE_FILES]
+    missing = ["/".join(p) for p in needed if not b.joinpath(*p).exists()]
+    if command == "export" and not missing:
+        shots = json.loads(b.joinpath("docs", "shot_plan.json").read_text(encoding="utf-8"))["shots"]
+        narr = json.loads(b.joinpath("docs", "narration.json").read_text(encoding="utf-8"))
+        script = json.loads(b.joinpath("docs", "script.json").read_text(encoding="utf-8"))
+        for sh in shots:
+            rel = f"media/video/selected/{sh['id']}.mp4"
+            if not b.joinpath(*rel.split("/")).exists():
+                missing.append(rel)
+        for ln in script["lines"]:
+            rel = f"media/audio/narration/{ln['id']}.wav"
+            if not b.joinpath(*rel.split("/")).exists():
+                missing.append(rel)
+        for ch in script["chapters"]:
+            rel = f"media/graphics/title_{ch['id']}.png"
+            if not b.joinpath(*rel.split("/")).exists():
+                missing.append(rel)
+        for ln in script["lines"]:
+            if ln["id"] not in narr:
+                missing.append(f"docs/narration.json entry for {ln['id']}")
+    return missing
+
+
+def load_bundle_state(ctx: Ctx):
+    """Script, shots, line starts, total frames and durations, all read from the bundle's own records."""
+    b = ctx.bundle
+    script = json.loads(b.joinpath("docs", "script.json").read_text(encoding="utf-8"))
+    plan = json.loads(b.joinpath("docs", "shot_plan.json").read_text(encoding="utf-8"))
+    narr = json.loads(b.joinpath("docs", "narration.json").read_text(encoding="utf-8"))
+    durations = {k: v["duration"] for k, v in narr.items()}
+    return script, plan["shots"], plan["line_starts"], plan["total_frames"], durations
+
+
 # ---------------------------------------------------------------- orchestration
 def run_all(ctx: Ctx):
     ctx.manifest.data["built_root"] = str(ctx.bundle)
