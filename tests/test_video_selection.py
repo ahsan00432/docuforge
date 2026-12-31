@@ -103,3 +103,33 @@ def test_changing_the_shot_inputs_does_regenerate(ctx, monkeypatch):
     monkeypatch.setattr(S, "render_candidate", lambda *a, **k: (rendered.append(a[2]), real(*a, **k))[1])
     S.s06_video(ctx, [dict(_shot(), seed=2020)], {SID: "kf-digest"})
     assert rendered, "a changed seed is a real input change and must regenerate"
+
+
+def _freeze_variants(monkeypatch, frozen):
+    """Make the candidates with the given variant numbers frozen (no motion); others render normally."""
+    real = S.render_candidate
+
+    def render(ffmpeg, img, out, n, variant):
+        if variant in frozen:
+            S.render_still(ffmpeg, img, out, n)
+        else:
+            real(ffmpeg, img, out, n, variant)
+
+    monkeypatch.setattr(S, "render_candidate", render)
+
+
+def test_third_candidate_is_tried_before_still(ctx, monkeypatch):
+    _freeze_variants(monkeypatch, frozen={1, 2})
+    idx = _run(ctx)
+    names = [c["name"] for c in idx["candidates"]]
+    assert names == ["c1", "c2", "c3"], f"a third candidate must be generated when the first two fail: {names}"
+    assert idx["winner"] == "c3", "the passing third candidate must win, not the still"
+
+
+def test_still_is_used_only_when_third_candidate_also_fails(ctx, monkeypatch):
+    _freeze_variants(monkeypatch, frozen={1, 2, 3})
+    idx = _run(ctx)
+    names = [c["name"] for c in idx["candidates"]]
+    assert names == ["c1", "c2", "c3", "still"]
+    assert idx["winner"] == "still"
+    assert any("still fallback" in m for _, m in ctx.flags)

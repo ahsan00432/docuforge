@@ -370,8 +370,10 @@ def s05_keyframes(ctx: Ctx, shots, vb):
 def render_candidate(ffmpeg, img, out, n, variant):
     if variant == 1:
         z, x = "min(zoom+0.0010,1.25)", "iw/2-(iw/zoom/2)"
-    else:
+    elif variant == 2:
         z, x = "1.2", f"(iw-iw/zoom)*on/{n}"
+    else:
+        z, x = "min(zoom+0.0005,1.12)", "iw/2-(iw/zoom/2)"
     y = "ih/2-(ih/zoom/2)"
     vf = f"scale=2560:-2,zoompan=z='{z}':x='{x}':y='{y}':d={n}:s=1280x720:fps=24,format=yuv420p"
     cmd = [ffmpeg, "-v", "error", "-y", "-loop", "1", "-i", str(img), "-vf", vf,
@@ -400,8 +402,16 @@ def _score(c, max_sharp):
     return round(0.35 * 1.0 + 0.25 * min(1.0, c["motion"] / 10) + 0.25 * 1.0 + 0.15 * (c["sharp"] / max_sharp), 4)
 
 
+def _gate_candidate(path, n):
+    if not qa.validate_video(path, expect_frames=n):
+        return {"path": path, "pass": False, "motion": 0.0, "sharp": 0.0, "reason": "failed decode or frame-count gate"}
+    motion = qa.motion(path)
+    return {"path": path, "pass": motion > 1.0, "motion": motion, "sharp": qa.sharpness(path),
+            "reason": "" if motion > 1.0 else "frozen or near-frozen"}
+
+
 def _generate_candidates(ctx: Ctx, ffmpeg, shot, kf):
-    """Render candidates into the staging folder and score them. Returns a list of dicts with 'path'."""
+    """Render candidates 1 and 2; if neither passes, try candidate 3; use the still only if all three fail."""
     sid, n = shot["id"], shot["gen_frames"]
     stage = ctx.p("media", "video", "candidates")
     stage.mkdir(parents=True, exist_ok=True)
@@ -409,16 +419,14 @@ def _generate_candidates(ctx: Ctx, ffmpeg, shot, kf):
     for k in (1, 2):
         path = stage / f"{sid}_c{k}.mp4"
         render_candidate(ffmpeg, kf, path, n, k)
-        if not qa.validate_video(path, expect_frames=n):
-            cands.append({"name": f"c{k}", "path": path, "pass": False, "motion": 0.0, "sharp": 0.0,
-                          "reason": "failed decode or frame-count gate"})
-            continue
-        motion = qa.motion(path)
-        cands.append({"name": f"c{k}", "path": path, "pass": motion > 1.0, "motion": motion,
-                      "sharp": qa.sharpness(path), "reason": "" if motion > 1.0 else "frozen or near-frozen"})
+        cands.append(dict(_gate_candidate(path, n), name=f"c{k}"))
+    if not any(c["pass"] for c in cands):
+        path = stage / f"{sid}_c3.mp4"
+        render_candidate(ffmpeg, kf, path, n, 3)
+        cands.append(dict(_gate_candidate(path, n), name="c3"))
     max_sharp = max([c["sharp"] for c in cands] + [0.0]) or 1.0
     for c in cands:
-        c["score"] = _score(c, max_sharp) if c["sharp"] or c["motion"] else 0.0
+        c["score"] = _score(c, max_sharp) if c["pass"] else 0.0
     if not any(c["pass"] for c in cands):
         still = stage / f"{sid}_still.mp4"
         render_still(ffmpeg, kf, still, n)
@@ -440,7 +448,7 @@ def _choose_winner(ctx: Ctx, sid, cands, want):
     return best["name"], ("fallback still" if best["name"] == "still" else "highest passing score")
 
 
-VIDEO_VERSION = "zoompan-v1"   # bump when the candidate renderer or its scoring changes
+VIDEO_VERSION = "zoompan-v2-3cand"   # bump when the candidate renderer or its scoring changes
 
 
 def _placement_path(ctx: Ctx, sid):
