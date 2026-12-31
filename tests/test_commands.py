@@ -25,15 +25,25 @@ def _run(args, cwd=ROOT, timeout=900):
 SCRATCH = ROOT / "out" / "test-scratch"
 
 
+_PROGRESS_BEFORE = {}
+
+
 @pytest.fixture(scope="module")
 def dry_out():
     out = SCRATCH / "dry"
     shutil.rmtree(SCRATCH, ignore_errors=True)
     out.mkdir(parents=True)
+    tracked = ROOT / "PROGRESS.md"
+    _PROGRESS_BEFORE["sha"] = hashlib.sha256(tracked.read_bytes()).hexdigest()
     r = _run(["dry-run", "--out", str(out)])
     assert r.returncode == 0, r.stdout + r.stderr
     yield out
     shutil.rmtree(SCRATCH, ignore_errors=True)
+
+
+def test_dry_run_leaves_tracked_progress_md_unchanged(dry_out):
+    after = hashlib.sha256((ROOT / "PROGRESS.md").read_bytes()).hexdigest()
+    assert after == _PROGRESS_BEFORE["sha"], "a dry run modified the tracked PROGRESS.md"
 
 
 @pytest.fixture

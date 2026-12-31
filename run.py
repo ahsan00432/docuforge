@@ -46,7 +46,9 @@ def write_progress(bundle: Path, manifest: Manifest, status: str, note: str = ""
         f"## Needs review ({len(review)})", *[f"- {k}" for k in review], "",
         "## Next", "- resume after the pending gate, or run the next milestone in PROGRESS.md",
     ]
-    (ROOT / "PROGRESS.md").write_text("\n".join(l for l in lines if l is not None) + "\n", encoding="utf-8")
+    # Written into the bundle, never the tracked repo file: runs must not modify PROGRESS.md in git.
+    (bundle / "logs" / "PROGRESS.md").parent.mkdir(parents=True, exist_ok=True)
+    (bundle / "logs" / "PROGRESS.md").write_text("\n".join(l for l in lines if l is not None) + "\n", encoding="utf-8")
 
 
 def check_required(cfg: dict):
