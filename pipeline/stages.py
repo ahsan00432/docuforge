@@ -557,7 +557,7 @@ def s10_export(ctx: Ctx, shots, starts, script, durations, total):
     run_step(ctx.manifest, "s10_export:srt", [subs], ctx.p("premiere", "subtitles.srt"),
              lambda tmp: xml_export.write_srt(subs, tmp), lambda p: p.stat().st_size > 10, min_bytes=2)
     fix = ctx.p("premiere", "fix_paths.py")
-    fix.write_text(xml_export.FIX_PATHS_PY, encoding="utf-8")
+    fix.write_text(xml_export.fix_paths_script(), encoding="utf-8")
     ctx.manifest.data["built_root"] = str(ctx.bundle)
     ctx.manifest.save()
 

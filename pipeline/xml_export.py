@@ -5,14 +5,15 @@ V1 selected clips | V2 graphics | A1 narration | A2 ambience | A4 music (ducked)
 """
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from urllib.parse import quote, unquote, urlparse
+from . import paths as _paths
 
 from .errors import ValidationError
 from .timing import FPS, srt_time
 
 
 def path_uri(p) -> str:
-    return "file://localhost" + quote(str(Path(p).resolve()))
+    text = str(p) if _paths.is_windows_path(p) else str(Path(p).resolve())
+    return _paths.to_uri(text)
 
 
 def _sub(parent, tag, text=None, **attrs):
@@ -127,7 +128,7 @@ def validate_timeline(xml_path, seq: dict, expected_total_frames: int, tolerance
             if s2 < e1:
                 problems.append(f"overlap on track: {id1} and {id2}")
     for ci in root.iter("pathurl"):
-        p = unquote(urlparse(ci.text).path)
+        p = _paths.from_uri(ci.text)
         if not Path(p).exists():
             problems.append(f"missing media: {p}")
     seq_dur = int(root.find("sequence/duration").text)
@@ -150,33 +151,54 @@ def write_srt(subtitles, path):
     return Path(path)
 
 
-FIX_PATHS_PY = '''"""fix_paths.py: rewrite media pathurls in timeline.xml after the bundle was moved.
+_MAIN_FIX_PATHS = """
 
-Usage: python fix_paths.py /absolute/path/to/project_bundle
-The bundle's original build root is read from project_manifest.json ("built_root").
+def main(argv):
+    bundle = Path(argv[1]) if len(argv) > 1 else Path(__file__).resolve().parent.parent
+    bundle = bundle.resolve()
+    manifest_path = bundle / "project_manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    old_root = manifest.get("built_root") or str(bundle)
+    new_root = str(bundle)
+    xml_path = bundle / "premiere" / "timeline.xml"
+    tree = ET.parse(xml_path)
+    changed, unresolved, missing = 0, [], []
+    for el in tree.getroot().iter("pathurl"):
+        uri = el.text
+        new_uri = remap_uri(uri, old_root, new_root)
+        if new_uri is None:
+            unresolved.append(uri)
+            continue
+        if new_uri != uri:
+            el.text = new_uri
+            changed += 1
+        if not Path(from_uri(el.text)).exists():
+            missing.append(from_uri(el.text))
+    tmp = xml_path.with_name(xml_path.name + ".tmp")
+    tree.write(tmp, encoding="UTF-8", xml_declaration=True)
+    os.replace(tmp, xml_path)
+    manifest["built_root"] = new_root
+    mtmp = manifest_path.with_name(manifest_path.name + ".tmp")
+    mtmp.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    os.replace(mtmp, manifest_path)
+    print(f"rewrote {changed} pathurls; missing after fix: {len(missing)}; outside bundle: {len(unresolved)}")
+    for m in (missing + unresolved)[:20]:
+        print("  problem:", m)
+    return 1 if (missing or unresolved) else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
 """
-import json
-import sys
-from pathlib import Path
-from urllib.parse import quote, unquote, urlparse
-import xml.etree.ElementTree as ET
 
-bundle = Path(sys.argv[1]).resolve()
-manifest = json.loads((bundle / "project_manifest.json").read_text(encoding="utf-8"))
-old_root = manifest["built_root"]
-xml_path = bundle / "premiere" / "timeline.xml"
-tree = ET.parse(xml_path)
-changed = 0
-for el in tree.getroot().iter("pathurl"):
-    p = unquote(urlparse(el.text).path)
-    if p.startswith(old_root):
-        new = str(bundle) + p[len(old_root):]
-        el.text = "file://localhost" + quote(new)
-        changed += 1
-tree.write(xml_path, encoding="UTF-8", xml_declaration=True)
-missing = [el.text for el in tree.getroot().iter("pathurl")
-           if not Path(unquote(urlparse(el.text).path)).exists()]
-print(f"rewrote {changed} pathurls; missing after fix: {len(missing)}")
-for m in missing[:20]:
-    print("  missing:", m)
-'''
+
+def fix_paths_script() -> str:
+    """Self-contained premiere/fix_paths.py: the shared path module plus the fixer itself."""
+    module_src = (Path(__file__).resolve().parent / "paths.py").read_text(encoding="utf-8")
+    header = ('"""fix_paths.py: point timeline.xml at this folder after the bundle was moved.\n\n'
+              'Usage: python fix_paths.py [path to project_bundle]   (defaults to this bundle)\n'
+              'Safe to run more than once, and after every move. Needs Python 3 only.\n"""\n'
+              'import json\nimport os\nimport sys\nimport xml.etree.ElementTree as ET\n'
+              'from pathlib import Path\n\n')
+    module_body = module_src.split('"""', 2)[2]          # drop the module docstring
+    return header + "# ---- shared path logic (copied from pipeline/paths.py) ----" + module_body + _MAIN_FIX_PATHS

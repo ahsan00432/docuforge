@@ -1,8 +1,8 @@
 # PROGRESS
 
-Updated: 2026-12-31T11:58:50
+Updated: 2026-12-31T12:11:49
 Status: packaged
-Note: archive documentary_v01.zip
+Note: archive documentary_v02.zip
 
 ## Done (70)
 - s01_research
