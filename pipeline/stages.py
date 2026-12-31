@@ -74,15 +74,17 @@ def file_digest(path) -> str:
 
 
 def finish_inputs(ctx: "Ctx", shots, total):
-    """Inputs for the preview: frame count, shot order, every selected clip, and the audio mix."""
+    """Inputs for the preview: frame count, shot order and handles, transitions, fades, every selected clip,
+    and the audio mix."""
     clips = {s["id"]: file_digest(ctx.p("media", "video", "selected", f"{s['id']}.mp4")) for s in shots}
-    return [total, [s["id"] for s in shots], clips, file_digest(ctx.p("media", "audio", "mix_master.wav"))]
+    return [total, [[s["id"], s["media_in"], s["len_frames"]] for s in shots], transitions_for(ctx, shots),
+            fade_frames(ctx.cfg), clips, file_digest(ctx.p("media", "audio", "mix_master.wav")), VIDEO_VERSION]
 
 
 def sound_inputs(ctx: "Ctx", name, starts, total, durations):
-    """Inputs for the sound mix: timing plus the content of every narration file it mixes."""
+    """Inputs for the sound mix: timing, the fade length, plus the content of every narration file it mixes."""
     narr = {lid: file_digest(ctx.p("media", "audio", "narration", f"{lid}.wav")) for lid in starts}
-    return [name, total, starts, durations, narr]
+    return [name, total, starts, durations, narr, ctx.cfg["transitions"]["fade_sec"]]
 
 
 def export_inputs(ctx: "Ctx", seq):
@@ -93,6 +95,107 @@ def export_inputs(ctx: "Ctx", seq):
             for c in clips:
                 contents[c["id"]] = file_digest(c["path"])
     return [seq, contents]
+
+
+def transitions_for(ctx_or_cfg, shots):
+    """Transitions from config: dissolve inside a chapter, dip to black between chapters."""
+    cfg = ctx_or_cfg.cfg if hasattr(ctx_or_cfg, "cfg") else ctx_or_cfg
+    t = cfg["transitions"]
+    return timing.transitions(shots, t["dissolve_sec"], t["dip_sec"])
+
+
+def fade_frames(cfg: dict) -> int:
+    return round(cfg["transitions"]["fade_sec"] * timing.FPS)
+
+
+def build_preview(ffmpeg, shots, transitions, fade, clip_paths, audio, out, total, workdir, fps=timing.FPS):
+    """Build preview.mp4 with the transitions, in small ffmpeg runs (each opens at most three inputs).
+
+    Parts, in playback order: a body per shot (its frames between transitions) and a transition clip per cut.
+    A cross dissolve is one xfade ('fade') centred on the cut: the outgoing shot supplies half, the incoming
+    shot half, both from its handle. A dip to black is two symmetric 'fade's through a black source (the
+    'fadeblack' filter is not symmetric in this ffmpeg build, so it is not used). Parts are joined with the
+    concat demuxer (video copied, they share one encoding) and the audio mix is added. Fades in and out at the
+    very start and end are part of the first and last body.
+    """
+    workdir = Path(workdir)
+    if workdir.exists():
+        shutil.rmtree(workdir)
+    workdir.mkdir(parents=True)
+    n = len(shots)
+    cuts = [sh["start"] for sh in shots]
+    splits = [timing.transition_split(t["frames"]) for t in transitions]   # (after, before) per cut
+    enc = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p", "-r", str(fps),
+           "-s", f"{W}x{H}", "-an"]
+
+    def run(cmd):
+        subprocess.run(cmd, check=True, capture_output=True, text=True)
+
+    bodies = []
+    for i, sh in enumerate(shots):
+        start = 0 if i == 0 else cuts[i] + splits[i - 1][0]
+        end = total if i == n - 1 else cuts[i + 1] - splits[i][1]
+        if end <= start:
+            raise ValidationError(f"{sh['id']} is too short for its transitions")
+        m0 = sh["media_in"] + (start - sh["start"])
+        m1 = sh["media_in"] + (end - sh["start"])
+        if m0 < 0 or m1 > sh["gen_frames"]:
+            raise ValidationError(f"{sh['id']}: preview needs media frames {m0}-{m1}; it has {sh['gen_frames']}")
+        length = end - start
+        vf = [f"trim=start_frame={m0}:end_frame={m1}", "setpts=PTS-STARTPTS"]
+        if fade and i == 0:
+            vf.append(f"fade=t=in:st=0:d={fade / fps:.6f}")
+        if fade and i == n - 1:
+            if length < fade:
+                raise ValidationError("the last shot is shorter than the fade out")
+            vf.append(f"fade=t=out:st={(length - fade) / fps:.6f}:d={fade / fps:.6f}")
+        body = workdir / f"body{i:03d}.mp4"
+        run([ffmpeg, "-v", "error", "-y", "-i", str(clip_paths[i]), "-vf", ",".join(vf)] + enc + [str(body)])
+        bodies.append((body, length))
+
+    trans_parts = []
+    for k, t in enumerate(transitions):
+        T = t["frames"]
+        after, before = splits[k]
+        cut = cuts[k + 1]
+        A, B = shots[k], shots[k + 1]
+        a_start = A["media_in"] + (cut - before - A["start"])
+        a_len = min(2 * T, A["gen_frames"] - a_start)
+        if t["kind"] == "dissolve":
+            b_start = B["media_in"] - before
+            b_len = min(2 * T, B["gen_frames"] - b_start)
+            graph = (f"[0:v]trim=start_frame={a_start}:end_frame={a_start + a_len},setpts=PTS-STARTPTS,settb=1/{fps}[a];"
+                     f"[1:v]trim=start_frame={b_start}:end_frame={b_start + b_len},setpts=PTS-STARTPTS,settb=1/{fps}[b];"
+                     f"[a][b]xfade=transition=fade:duration={T / fps:.6f}:offset=0[v]")
+        else:
+            b_start = B["media_in"]
+            b_len = min(2 * T, B["gen_frames"] - b_start)
+            graph = (f"[0:v]trim=start_frame={a_start}:end_frame={a_start + a_len},setpts=PTS-STARTPTS,settb=1/{fps}[a];"
+                     f"[1:v]trim=start_frame={b_start}:end_frame={b_start + b_len},setpts=PTS-STARTPTS,settb=1/{fps}[b];"
+                     f"color=c=black:s={W}x{H}:r={fps}:d={2 * T / fps:.6f},format=yuv420p,settb=1/{fps}[k];"
+                     f"[a][k]xfade=transition=fade:duration={before / fps:.6f}:offset=0[d];"
+                     f"[d][b]xfade=transition=fade:duration={after / fps:.6f}:offset={before / fps:.6f}[v]")
+        if a_len <= 0 or b_len <= 0 or a_start < 0 or b_start < 0:
+            raise ValidationError(f"transition at frame {cut}: not enough handle media")
+        part = workdir / f"trans{k:03d}.mp4"
+        run([ffmpeg, "-v", "error", "-y", "-i", str(clip_paths[k]), "-i", str(clip_paths[k + 1]),
+             "-filter_complex", graph, "-map", "[v]", "-frames:v", str(T)] + enc + [str(part)])
+        trans_parts.append((part, T))
+
+    ordered = [bodies[0]]
+    for k in range(n - 1):
+        ordered += [trans_parts[k], bodies[k + 1]]
+    if sum(length for _, length in ordered) != total:
+        raise ValidationError(f"preview parts add up to {sum(l for _, l in ordered)} frames; timeline is {total}")
+    listfile = workdir / "parts.txt"
+    listfile.write_text("".join(f"file '{p.resolve()}'\n" for p, _ in ordered), encoding="utf-8")
+    video_only = workdir / "video.mp4"
+    run([ffmpeg, "-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", str(listfile), "-c", "copy",
+         str(video_only)])
+    run([ffmpeg, "-v", "error", "-y", "-i", str(video_only), "-i", str(audio), "-map", "0:v", "-map", "1:a",
+         "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-t", f"{total / fps:.6f}", "-movflags", "+faststart",
+         str(out)])
+    return out
 
 
 # ---------------------------------------------------------------- gates
@@ -119,6 +222,14 @@ def review_digest(ctx: "Ctx", name: str) -> str:
     return h.hexdigest()
 
 
+def ensure_overrides(ctx: Ctx):
+    """Create the empty overrides file once. Reviewers edit it; the candidates gate digests it."""
+    f = ctx.p("docs", "overrides.json")
+    if not f.exists():
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text("{}\n", encoding="utf-8")
+
+
 def gate(ctx: Ctx, name: str):
     """Pass only when the approval records the digest of the content as it is now.
 
@@ -134,6 +245,8 @@ def gate(ctx: Ctx, name: str):
         except (json.JSONDecodeError, UnicodeDecodeError):
             rec = None
         if isinstance(rec, dict) and rec.get("gate") == name and rec.get("content_sha256") == current:
+            if ctx.auto_approve and ctx.dry_run:       # same report as the run that wrote the approval
+                ctx.flag("gates", f"gate '{name}' auto-approved in dry-run (NOT a human approval)")
             return
         stale = True
     if ctx.auto_approve and ctx.dry_run:
@@ -206,6 +319,12 @@ def check_renderer_settings(cfg: dict):
         raise ValidationError(f"config fps {cfg['fps']} does not match the timing grid ({timing.FPS} fps)")
     if cfg["tts"]["sample_rate"] != SR:
         raise ValidationError(f"config tts.sample_rate {cfg['tts']['sample_rate']} does not match {SR}")
+    tr = cfg["transitions"]
+    if min(tr.values()) < 0:
+        raise ValidationError("transitions: lengths must be 0 or more")
+    if round(cfg["handle_sec"] * timing.FPS) * 2 < max(round(tr["dissolve_sec"] * timing.FPS),
+                                                        round(tr["dip_sec"] * timing.FPS)):
+        raise ValidationError("handle_sec is too short for the transitions (each needs half from each clip)")
     if not 1 <= cfg["candidates_default"] <= cfg["candidates_max"] <= 3:
         raise ValidationError("candidates need 1 <= candidates_default <= candidates_max <= 3 (three renderers)")
 
@@ -302,6 +421,10 @@ def best_take(line_id, speech, idx, tts, seed_base):
     return wav, rec
 
 
+def take_record_path(ctx: Ctx, line_id: str) -> Path:
+    return ctx.p("docs", "narration_takes", f"{line_id}.json")
+
+
 def s03_narration(ctx: Ctx, script: dict):
     tts = ctx.cfg["tts"]
     seed_base = ctx.cfg["seed_base"]
@@ -315,6 +438,8 @@ def s03_narration(ctx: Ctx, script: dict):
             wav, rec = best_take(ln["id"], speech, idx, tts, seed_base)
             sf.write(tmp, wav, SR, format="WAV", subtype="FLOAT")
             results[ln["id"]] = rec
+            # Keep the take record beside the audio, so a cached run reports the same seed and attempts.
+            save_json_atomic(take_record_path(ctx, ln["id"]), rec)
 
         run_step(ctx.manifest, key, [speech, idx, tts, seed_base], out, produce,
                  lambda p: qa.validate_wav(p), min_bytes=ctx.cfg["min_bytes"]["wav"])
@@ -328,7 +453,10 @@ def s03_narration(ctx: Ctx, script: dict):
     for ln in script["lines"]:
         info = sf.info(ctx.p("media", "audio", "narration", f"{ln['id']}.wav"))
         durations[ln["id"]] = info.frames / info.samplerate
-        report[ln["id"]] = {"duration": durations[ln["id"]], **(results.get(ln["id"]) or {"cached": True})}
+        rec = results.get(ln["id"])
+        if rec is None and take_record_path(ctx, ln["id"]).exists():
+            rec = json.loads(take_record_path(ctx, ln["id"]).read_text(encoding="utf-8"))
+        report[ln["id"]] = {"duration": durations[ln["id"]], **(rec or {"cached": True})}
     save_json_atomic(ctx.p("docs", "narration.json"), report)
     return durations
 
@@ -339,8 +467,12 @@ def s04_shots(ctx: Ctx, script: dict, durations: dict):
                                       **timing.settings_from_config(ctx.cfg))
     total = timing.total_frames(shots)
     plan = {"shots": shots, "line_starts": starts, "total_frames": total}
+    trans = transitions_for(ctx, shots)
+    timing.check_handles(round(ctx.cfg["handle_sec"] * timing.FPS), trans)
+    timing.check_shot_lengths(shots, trans)
 
-    run_step(ctx.manifest, "s04_shots", [durations, script], ctx.p("docs", "shot_plan.json"),
+    run_step(ctx.manifest, "s04_shots", [durations, script, timing.settings_from_config(ctx.cfg), ctx.cfg["transitions"]],
+             ctx.p("docs", "shot_plan.json"),
              lambda tmp: save_json_atomic(tmp, plan), qa.validate_json, min_bytes=2)
 
     fields = ["id", "kind", "chapter", "line_id", "start", "end", "len_frames", "gen_frames", "type",
@@ -630,7 +762,7 @@ def s07_graphics(ctx: Ctx, script: dict):
 
 
 # ---------------------------------------------------------------- stage 8: sound
-def _sound_arrays(ctx: Ctx, starts: dict, total: int):
+def _sound_arrays(ctx: Ctx, starts: dict, total: int, fade_sec: float):
     n = total * SPS
     narr = np.zeros(n, dtype=np.float32)
     for ln_id, start in starts.items():
@@ -650,6 +782,8 @@ def _sound_arrays(ctx: Ctx, starts: dict, total: int):
     env = uniform_filter1d(np.abs(narr), size=SR // 4)
     gain = (1.0 - 0.75 * np.clip(env * 40, 0, 1)).astype(np.float32)   # duck 75% under narration
     music_d = music * gain
+    edge = np.minimum(1.0, np.minimum(t, t[-1] - t) / fade_sec).astype(np.float32)   # fade in and out
+    narr, music_d, amb = narr * edge, music_d * edge, amb * edge
     raw = narr + music_d + amb
     peak = float(np.max(np.abs(raw))) or 1.0
     target_rms = 10 ** (-20 / 20)
@@ -672,7 +806,7 @@ def s08_sound(ctx: Ctx, starts: dict, total: int, durations: dict):
         def produce(tmp, name=name):
             nonlocal arrays
             if arrays is None:
-                arrays = _sound_arrays(ctx, starts, total)
+                arrays = _sound_arrays(ctx, starts, total, ctx.cfg["transitions"]["fade_sec"])
             sf.write(tmp, arrays[name], SR, format="WAV", subtype="FLOAT")
 
         run_step(ctx.manifest, f"s08_sound:{name}", sound_inputs(ctx, name, starts, total, durations), out, produce,
@@ -709,30 +843,22 @@ def s08_sound(ctx: Ctx, starts: dict, total: int, durations: dict):
 # ---------------------------------------------------------------- stage 9: finish (preview)
 def s09_finish(ctx: Ctx, shots, total: int):
     ffmpeg = find_bin("ffmpeg")
-    listfile = ctx.temp / "concat.txt"
-    listfile.parent.mkdir(parents=True, exist_ok=True)
-    lines = []
-    for s in shots:
-        path = ctx.p("media", "video", "selected", f"{s['id']}.mp4").resolve()
-        lines += [f"file '{path}'", f"inpoint 0", f"outpoint {s['len_frames'] / timing.FPS:.6f}"]
-    listfile.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    clips = [ctx.p("media", "video", "selected", f"{sh['id']}.mp4") for sh in shots]
     master = ctx.p("media", "audio", "mix_master.wav")
     out = ctx.bundle / "preview.mp4"
+    trans = transitions_for(ctx, shots)
+    fade = fade_frames(ctx.cfg)
 
     def produce(tmp):
-        cmd = [ffmpeg, "-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", str(listfile),
-               "-i", str(master), "-map", "0:v", "-map", "1:a",
-               "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-r", "24", "-pix_fmt", "yuv420p",
-               "-s", "1920x1080", "-c:a", "aac", "-b:a", "192k", "-shortest", "-t", f"{total / timing.FPS:.6f}",
-               "-movflags", "+faststart", str(tmp)]
-        subprocess.run(cmd, check=True, capture_output=True, text=True)
+        build_preview(ffmpeg, shots, trans, fade, clips, master, tmp, total, ctx.temp / "preview_parts")
 
     run_step(ctx.manifest, "s09_finish:preview", finish_inputs(ctx, shots, total), out, produce,
-             lambda p: qa.validate_video(p, expect_size=OUT_SIZE), min_bytes=ctx.cfg["min_bytes"]["mp4"])
+             lambda p: qa.validate_video(p, expect_frames=total, expect_size=OUT_SIZE),
+             min_bytes=ctx.cfg["min_bytes"]["mp4"])
 
 
 # ---------------------------------------------------------------- stage 10: export
-def build_sequence(bundle, shots, starts, script, durations, total):
+def build_sequence(bundle, shots, starts, script, durations, total, transitions=(), fade_frames=0):
     """The sequence as xml_export needs it: V1 shots, V2 titles and AI-reconstruction labels,
     A1 narration, A2 ambience, A4 music. Clips that share a file all agree on its length."""
     def p(*parts):
@@ -745,8 +871,9 @@ def build_sequence(bundle, shots, starts, script, durations, total):
     label_frames = max(s["len_frames"] for s in shots)
     v1, v2 = [], []
     for s in shots:
+        head = s.get("media_in", 0)   # the shot starts after its head handle
         v1.append({"id": f"v1_{s['id']}", "name": s["id"], "start": s["start"], "end": s["end"],
-                   "in": 0, "out": s["len_frames"], "media_frames": s["gen_frames"],
+                   "in": head, "out": head + s["len_frames"], "media_frames": s["gen_frames"],
                    "path": p("media", "video", "selected", f"{s['id']}.mp4"), "file_id": f"file_{s['id']}"})
         if s["is_reconstruction"]:
             v2.append({"id": f"v2_lbl_{s['id']}", "name": "AI reconstruction", "start": s["start"], "end": s["end"],
@@ -764,13 +891,26 @@ def build_sequence(bundle, shots, starts, script, durations, total):
            "media_frames": total, "path": p("media", "audio", "ambience", "ambience.wav"), "file_id": "file_amb"}]
     a4 = [{"id": "a4_music", "name": "music (ducked)", "start": 0, "end": total, "in": 0, "out": total,
            "media_frames": total, "path": p("media", "audio", "music", "music_ducked.wav"), "file_id": "file_music"}]
-    return {"name": script["title"], "total_frames": total,
+    # Transitions are centred on the cut: the outgoing clip uses the tail half, the incoming the head half.
+    xml_trans = []
+    for t in transitions:
+        after, before = timing.transition_split(t["frames"])
+        xml_trans.append({"track": "V1", "start": t["cut"] - before, "end": t["cut"] + after,
+                          "alignment": "center", "kind": t["kind"],
+                          "effect": "Cross Dissolve" if t["kind"] == "dissolve" else "Dip to Black"})
+    if fade_frames:
+        xml_trans.append({"track": "V1", "start": 0, "end": fade_frames, "alignment": "start-black",
+                          "kind": "fade", "effect": "Dip to Black"})
+        xml_trans.append({"track": "V1", "start": total - fade_frames, "end": total, "alignment": "end-black",
+                          "kind": "fade", "effect": "Dip to Black"})
+    return {"name": script["title"], "total_frames": total, "transitions": xml_trans,
             "video": {"V1": v1, "V2": v2}, "audio": {"A1": a1, "A2": a2, "A4": a4}}
 
 
 def s10_export(ctx: Ctx, shots, starts, script, durations, total):
     lines = script["lines"]
-    seq = build_sequence(ctx.bundle, shots, starts, script, durations, total)
+    seq = build_sequence(ctx.bundle, shots, starts, script, durations, total,
+                         transitions=transitions_for(ctx, shots), fade_frames=fade_frames(ctx.cfg))
     subs = [(starts[ln["id"]], starts[ln["id"]] + round(durations[ln["id"]] * timing.FPS), ln["text"])
             for ln in lines]
 
@@ -841,7 +981,6 @@ Candidate models (not run in this build):
 - faster-whisper / Whisper large-v3-turbo: MIT
 - piper-voice-ur-fasih (Urdu candidate): MIT, trained on a dataset whose terms need review
 """, encoding="utf-8")
-    (ctx.p("docs", "overrides.json")).write_text("{}\n", encoding="utf-8") if not ctx.p("docs", "overrides.json").exists() else None
     (ctx.bundle / "README.txt").write_text("""DOCUMENTARY PACKAGE
 
 1. Extract the whole archive (keep folder structure).
@@ -927,6 +1066,7 @@ def load_bundle_state(ctx: Ctx):
 def run_all(ctx: Ctx):
     check_renderer_settings(ctx.cfg)
     ctx.manifest.data["built_root"] = str(ctx.bundle)
+    ensure_overrides(ctx)   # exists before the first gate digests it, so every run digests the same content
     claims = s01_research(ctx)
     script = s02_script(ctx, claims)
     gate(ctx, "facts_and_script")

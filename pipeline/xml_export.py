@@ -52,6 +52,26 @@ def _clip(track, clip, kind):
     return ci
 
 
+def _transition(track, t):
+    """FCP 7 xmeml transitionitem. The effect ids are not yet tested in Premiere Pro 2024 (unverified)."""
+    ti = _sub(track, "transitionitem")
+    _sub(ti, "start", t["start"])
+    _sub(ti, "end", t["end"])
+    _sub(ti, "alignment", t["alignment"])
+    _rate(ti)
+    eff = _sub(ti, "effect")
+    _sub(eff, "name", t["effect"])
+    _sub(eff, "effectid", t["effect"])
+    _sub(eff, "effecttype", "transition")
+    _sub(eff, "mediatype", "video")
+    _sub(eff, "wipecode", 0)
+    _sub(eff, "wipeaccuracy", 100)
+    _sub(eff, "startratio", 0)
+    _sub(eff, "endratio", 1)
+    _sub(eff, "reverse", "FALSE")
+    return ti
+
+
 def build_xml_tree(seq: dict) -> ET.ElementTree:
     """seq = {"name", "total_frames", "video": {"V1": [...], "V2": [...]},
               "audio": {"A1": [...], "A2": [...], "A4": [...]}}; clip = {id,name,start,end,in,out,path,media_frames,file_id}"""
@@ -78,6 +98,9 @@ def build_xml_tree(seq: dict) -> ET.ElementTree:
         track = _sub(v, "track")
         for clip in seq["video"][name]:
             _clip(track, clip, "video")
+        for t in seq.get("transitions", []):
+            if t["track"] == name:
+                _transition(track, t)
 
     a = _sub(media, "audio")
     afmt = _sub(a, "format")
@@ -113,7 +136,24 @@ def validate_timeline(xml_path, seq: dict, expected_total_frames: int, tolerance
     problems = []
     for track in root.iter("track"):
         spans = []
-        for ci in track.findall("clipitem"):
+        clips_by_track = track.findall("clipitem")
+        for ti in track.findall("transitionitem"):
+            if ti.findtext("alignment") != "center":
+                continue   # fades to and from black sit at the sequence ends; no clip needs handles for them
+            t0, t1 = int(ti.findtext("start")), int(ti.findtext("end"))
+            before, after = (t1 - t0) // 2, (t1 - t0) - (t1 - t0) // 2
+            cut = t0 + before
+            outgoing = [c for c in clips_by_track if int(c.findtext("end")) == cut]
+            incoming = [c for c in clips_by_track if int(c.findtext("start")) == cut]
+            if not outgoing or not incoming:
+                problems.append(f"transition at frame {cut} has no clip on both sides")
+                continue
+            a, b = outgoing[0], incoming[0]
+            if int(a.findtext("out")) + after > int(a.findtext("file/duration")):
+                problems.append(f"{a.get('id')}: no handle after the cut at {cut} for the transition")
+            if int(b.findtext("in")) < before:
+                problems.append(f"{b.get('id')}: no handle before the cut at {cut} for the transition")
+        for ci in clips_by_track:
             start, end = int(ci.findtext("start")), int(ci.findtext("end"))
             i, o = int(ci.findtext("in")), int(ci.findtext("out"))
             dur = int(ci.findtext("file/duration"))

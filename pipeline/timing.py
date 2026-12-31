@@ -28,7 +28,8 @@ def shot_count(line_sec: float, max_shot: float = MAX_SHOT_SEC, pad: float = PAD
 
 
 def gen_frames(shot_frames: int, fps: int = FPS, handle_sec: float = HANDLE_SEC) -> int:
-    need = shot_frames + round(handle_sec * fps)
+    """Media length: the shot plus one handle before and one after it, rounded up to 4k+1."""
+    need = shot_frames + 2 * round(handle_sec * fps)
     k = max(0, math.ceil((need - 1) / 4))
     return 4 * k + 1
 
@@ -57,6 +58,7 @@ def build_plan(chapters, lines, durations, fps=FPS, max_shot=MAX_SHOT_SEC, pad=P
     Returns (shots, line_starts) where line_starts maps line id -> start frame.
     """
     silent_frames = round(silent * fps)
+    handle_frames = round(handle * fps)
     shots, line_starts = [], {}
     cursor = 0
     counter = 0
@@ -68,6 +70,7 @@ def build_plan(chapters, lines, durations, fps=FPS, max_shot=MAX_SHOT_SEC, pad=P
             "id": f"S{counter:03d}", "kind": kind, "chapter": chapter, "line_id": line_id,
             "type": shot_type, "camera_move": camera, "visual_idea": idea,
             "start": cursor, "end": cursor + length, "len_frames": length,
+            "media_in": handle_frames,   # the shot starts this many frames into its media (the head handle)
             "gen_frames": gen_frames(length, fps, handle), "is_reconstruction": recon,
             "seed": 1000 + counter * 10,
         }
@@ -86,6 +89,42 @@ def build_plan(chapters, lines, durations, fps=FPS, max_shot=MAX_SHOT_SEC, pad=P
         add("silent", ch["id"], None, silent_frames, f"{ch['title']}: detail insert", False, "still",
             "macro detail")
     return shots, line_starts
+
+
+def transition_split(frames: int):
+    """(frames of the outgoing clip's tail, frames of the incoming clip's head) around a cut. Sums to frames."""
+    head = frames // 2
+    return frames - head, head
+
+
+def transitions(shots, dissolve_sec: float, dip_sec: float, fps: int = FPS):
+    """Between consecutive shots: a cross dissolve inside a chapter, a dip to black between chapters."""
+    out = []
+    for a, b in zip(shots, shots[1:]):
+        kind = "dissolve" if a["chapter"] == b["chapter"] else "dip"
+        frames = round((dissolve_sec if kind == "dissolve" else dip_sec) * fps)
+        out.append({"kind": kind, "cut": b["start"], "frames": frames})
+    return out
+
+
+def check_handles(handle_frames: int, transitions) -> None:
+    """Every transition needs its half from each clip's handle, so the handle must cover the longest half."""
+    if not transitions:
+        return
+    need = max((t["frames"] + 1) // 2 for t in transitions)
+    if handle_frames < need:
+        raise ValidationError(f"handle of {handle_frames} frames is shorter than half of the longest transition "
+                              f"({need} frames needed); raise handle_sec or shorten the transition")
+
+
+def check_shot_lengths(shots, transitions) -> None:
+    """A shot must be at least as long as the longest transition, or two transitions would overlap."""
+    if not transitions:
+        return
+    longest = max(t["frames"] for t in transitions)
+    short = [s["id"] for s in shots if s["len_frames"] < longest]
+    if short:
+        raise ValidationError(f"shots shorter than the longest transition ({longest} frames): {short[:5]}")
 
 
 def total_frames(shots) -> int:

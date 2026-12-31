@@ -16,7 +16,7 @@ from pipeline.state import Manifest  # noqa: E402
 
 
 def _ctx(bundle: Path):
-    cfg = {"tts": {}, "min_bytes": {}, "seed_base": 1000}
+    cfg = {"tts": {}, "min_bytes": {}, "seed_base": 1000, "transitions": {"dissolve_sec": 0.5, "dip_sec": 1.0, "fade_sec": 1.0}}
     return S.Ctx(bundle=bundle, temp=bundle.parent / "temp", cfg=cfg, manifest=Manifest(bundle),
                  fixtures=ROOT / "fixtures", dry_run=True, auto_approve=True, log=lambda *_: None)
 
@@ -32,7 +32,7 @@ def bundle(tmp_path):
     return b
 
 
-SHOTS = [{"id": "S001", "is_reconstruction": False}]
+SHOTS = [{"id": "S001", "is_reconstruction": False, "chapter": "C1", "start": 0, "media_in": 0, "len_frames": 24}]
 
 
 def test_preview_key_changes_when_selected_clip_changes(bundle):

@@ -28,7 +28,9 @@ def _bundle(tmp_path):
     for lid, amp in (("L1", 0.31), ("L2", 0.12)):   # different levels, so a gain is needed
         sf.write(b / "media/audio/narration" / f"{lid}.wav", (amp * np.sin(2 * np.pi * 180 * t)).astype(np.float32),
                  SR, subtype="FLOAT")
-    ctx = S.Ctx(bundle=b, temp=tmp_path / "temp", cfg={"min_bytes": {"wav": 1000}, "tts": {"min_rms": 0.005}},
+    cfg = {"min_bytes": {"wav": 1000}, "tts": {"min_rms": 0.005},   # same keys as config.yaml
+           "transitions": {"dissolve_sec": 0.5, "dip_sec": 1.0, "fade_sec": 1.0}}
+    ctx = S.Ctx(bundle=b, temp=tmp_path / "temp", cfg=cfg,
                 manifest=Manifest(b), fixtures=ROOT / "fixtures", dry_run=True, auto_approve=True,
                 log=lambda *_: None)
     S.s08_sound(ctx, STARTS, TOTAL, DURS)

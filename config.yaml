@@ -21,6 +21,12 @@ line_pad_sec: 0.5        # breathing room after each narration line
 handle_sec: 0.5          # extra media before and after each shot (video model frame rule)
 silent_shot_sec: 3.0     # establishing and detail inserts
 
+# Transitions (seconds). Centred on each cut, so each shot needs handle_sec of media past its ends.
+transitions:
+  dissolve_sec: 0.5      # cross dissolve between shots in the same chapter
+  dip_sec: 1.0           # dip to black between chapters (half fades out, half fades in)
+  fade_sec: 1.0          # fade in at the start and out at the end (video and audio)
+
 # Video candidates per shot. Renders the first `candidates_default`; tries up to `candidates_max`
 # (at most 3 renderers) only when all of the first ones fail; then the still fallback.
 candidates_default: 2
