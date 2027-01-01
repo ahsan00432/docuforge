@@ -95,6 +95,12 @@ def sound_inputs(ctx: "Ctx", name, starts, total, durations):
     return [name, total, starts, durations, narr, ctx.cfg["transitions"]["fade_sec"]]
 
 
+def _bin_clips(bins):
+    for b in bins:
+        yield from b.get("clips", [])
+        yield from _bin_clips(b.get("bins", []))
+
+
 def export_inputs(ctx: "Ctx", seq):
     """Inputs for the timeline and SRT: the sequence plus the content of every file it references."""
     contents = {}
@@ -102,6 +108,8 @@ def export_inputs(ctx: "Ctx", seq):
         for clips in tracks.values():
             for c in clips:
                 contents[c["id"]] = file_digest(c["path"])
+    for c in _bin_clips(seq.get("bins", [])):
+        contents[c["id"]] = file_digest(c["path"])
     return [seq, contents, aspect_of(ctx)]
 
 
@@ -424,7 +432,7 @@ def stub_asr(text: str, attempt: int, line_id: str):
     return words
 
 
-def best_take(line_id, speech, idx, tts, seed_base, language="en"):
+def best_take(line_id, speech, idx, tts, seed_base, language="en", keep=None):
     ref = qa.words_for_compare(speech, language)
     allowed = qa.allowed_errors(len(ref), tts["max_wer"])
     best = None
@@ -432,6 +440,8 @@ def best_take(line_id, speech, idx, tts, seed_base, language="en"):
     for attempt in range(1, tts["max_attempts"] + 1):
         seed = seed_base + idx * 100 + (attempt - 1) * tts["seed_step"]
         wav = stub_tts(speech, seed)
+        if keep is not None:
+            keep.append((attempt, wav))   # every attempt, so the unchosen ones can go in the takes bin
         hyp = stub_asr(speech, attempt, line_id)
         hyp = [tok for w in hyp for tok in qa.words_for_compare(w, language)]   # same normalization as the reference
         errs = qa.word_errors(ref, hyp)
@@ -450,6 +460,20 @@ def best_take(line_id, speech, idx, tts, seed_base, language="en"):
     rec = {"speech_text": speech, "attempts": attempts, "chosen_seed": seed, "errors": errs,
            "allowed": allowed, "status": "done" if passed else "needs_review", "duration": len(wav) / SR}
     return wav, rec
+
+
+def takes_dir(ctx: Ctx) -> Path:
+    return ctx.p("media", "audio", "takes")
+
+
+def takes_alternates(ctx: Ctx, line_id: str, kept, take):
+    """Write every attempt that was not chosen as media/audio/takes/<line>_take<attempt>.wav (alternate takes)."""
+    for old in takes_dir(ctx).glob(f"{line_id}_take*.wav"):
+        old.unlink()
+    takes_dir(ctx).mkdir(parents=True, exist_ok=True)
+    for (attempt, wav), rec in zip(kept, take["attempts"]):
+        if rec["seed"] != take["chosen_seed"]:
+            sf.write(takes_dir(ctx) / f"{line_id}_take{attempt}.wav", wav, SR, format="WAV", subtype="FLOAT")
 
 
 def take_record_path(ctx: Ctx, line_id: str) -> Path:
@@ -518,8 +542,10 @@ def s03_narration(ctx: Ctx, script: dict):
                         "errors": None, "allowed": None, "status": "done", "duration": len(wav) / SR,
                         "note": "user recording; no ASR check was run on it"}
             else:
-                wav, take = best_take(ln["id"], speech, idx, tts, seed_base, lang.code)
+                kept = []
+                wav, take = best_take(ln["id"], speech, idx, tts, seed_base, lang.code, keep=kept)
                 take["source"] = "stub"
+                takes_alternates(ctx, ln["id"], kept, take)
             sf.write(tmp, wav, SR, format="WAV", subtype="FLOAT")
             results[ln["id"]] = take
             # Keep the take record beside the audio, so a cached run reports the same seed and attempts.
@@ -932,6 +958,25 @@ def s08_sound(ctx: Ctx, starts: dict, total: int, durations: dict):
 
         run_step(ctx.manifest, f"s08_sound:{name}", sound_inputs(ctx, name, starts, total, durations), out, produce,
                  lambda p: qa.validate_wav(p), min_bytes=ctx.cfg["min_bytes"]["wav"])
+    # One narration file per line for the timeline: an exact slice of narration_mix.wav (same level as the preview),
+    # whole frames long. The stem is read once, lazily, for all the lines.
+    mix_path = ctx.p("media", "audio", "narration_mix.wav")
+    mix_cache = []
+    for ln_id, start in starts.items():
+        n_frames = int(round(durations[ln_id] * timing.FPS))
+
+        def produce_line(tmp, ln_id=ln_id, start=start, n_frames=n_frames):
+            if not mix_cache:
+                mix_cache.append(sf.read(mix_path, dtype="float32")[0])
+            want = n_frames * SPS
+            seg = mix_cache[0][start * SPS:start * SPS + want]
+            if len(seg) != want:
+                raise ValidationError(f"{ln_id} runs past the end of the timeline")
+            sf.write(tmp, seg, SR, format="WAV", subtype="FLOAT")
+
+        run_step(ctx.manifest, f"s08_line:{ln_id}", [file_digest(mix_path), start, n_frames],
+                 ctx.p("media", "audio", "narration_lines", f"{ln_id}.wav"), produce_line,
+                 lambda p: qa.validate_wav(p), min_bytes=ctx.cfg["min_bytes"]["wav"])
     # Audit: every narration line audible, music present, silent gaps reported.
     audit = {"lines": {}, "music_rms": None, "silent_gaps_s": []}
     music, _ = sf.read(ctx.p("media", "audio", "music", "music_ducked.wav"), dtype="float32")
@@ -981,37 +1026,50 @@ def s09_finish(ctx: Ctx, shots, total: int):
 
 # ---------------------------------------------------------------- stage 10: export
 def build_sequence(bundle, shots, starts, script, durations, total, transitions=(), fade_frames=0, size=(W, H)):
-    """The sequence as xml_export needs it: V1 shots, V2 titles and AI-reconstruction labels,
-    A1 narration, A2 ambience, A4 music. Clips that share a file all agree on its length."""
+    """The sequence as xml_export needs it. Tracks: V1 shots, V2 titles and AI-reconstruction labels,
+    A1 one narration clip per line, A2 ambience, A4 music. Clip names carry their track and shot
+    ("V1 · S001 · ..."). Markers sit at chapter starts. Bins: Shots, Titles and labels, Narration lines,
+    Music and ambience, and Alternate takes (rejected video candidates and unchosen narration takes).
+    Clips that share a file all agree on its length."""
     def p(*parts):
         return Path(bundle).joinpath(*parts)
 
+    fps = timing.FPS
     lines = script["lines"]
     chapters = script["chapters"]
-    # One shared label file for every reconstruction shot: its length is the longest shot, so every
-    # clip is a window into the same file and the file has one duration in timeline.xml.
+    shot_by_id = {s["id"]: s for s in shots}
+    # One shared label file for every reconstruction shot: its length is the longest shot.
     label_frames = max(s["len_frames"] for s in shots)
     v1, v2 = [], []
     for s in shots:
         head = s.get("media_in", 0)   # the shot starts after its head handle
-        v1.append({"id": f"v1_{s['id']}", "name": s["id"], "start": s["start"], "end": s["end"],
+        idea = (s.get("visual_idea") or s.get("kind") or "").strip()[:60]
+        v1.append({"id": f"v1_{s['id']}", "name": f"V1 · {s['id']} · {idea}", "start": s["start"], "end": s["end"],
                    "in": head, "out": head + s["len_frames"], "media_frames": s["gen_frames"],
                    "path": p("media", "video", "selected", f"{s['id']}.mp4"), "file_id": f"file_{s['id']}"})
         if s["is_reconstruction"]:
-            v2.append({"id": f"v2_lbl_{s['id']}", "name": "AI reconstruction", "start": s["start"], "end": s["end"],
-                       "in": 0, "out": s["len_frames"], "media_frames": label_frames,
+            v2.append({"id": f"v2_lbl_{s['id']}", "name": f"V2 · AI reconstruction label · {s['id']}",
+                       "start": s["start"], "end": s["end"], "in": 0, "out": s["len_frames"],
+                       "media_frames": label_frames,
                        "path": p("media", "graphics", "label_ai_reconstruction.png"), "file_id": "file_label"})
     for ch in chapters:
         first = next(s for s in shots if s["chapter"] == ch["id"])
-        v2.append({"id": f"v2_title_{ch['id']}", "name": ch["title"], "start": first["start"],
+        v2.append({"id": f"v2_title_{ch['id']}", "name": f"V2 · Title · {ch['title']}", "start": first["start"],
                    "end": first["start"] + 48, "in": 0, "out": 48, "media_frames": 48,
                    "path": p("media", "graphics", f"title_{ch['id']}.png"), "file_id": f"file_title_{ch['id']}"})
-    # Narration is the scaled narration stem for the whole timeline: the same level as the preview.
-    a1 = [{"id": "a1_narration", "name": "narration (mix)", "start": 0, "end": total, "in": 0, "out": total,
-           "media_frames": total, "path": p("media", "audio", "narration_mix.wav"), "file_id": "file_narration"}]
-    a2 = [{"id": "a2_amb", "name": "ambience", "start": 0, "end": total, "in": 0, "out": total,
+    # A1: one narration clip per line, at the line's start, as long as the line (exact slices of the stem).
+    a1 = []
+    for ln in lines:
+        lid = ln["id"]
+        if lid not in starts:
+            continue
+        n = int(round(durations[lid] * fps))
+        a1.append({"id": f"a1_{lid}", "name": f"A1 · {lid} narration", "start": starts[lid],
+                   "end": starts[lid] + n, "in": 0, "out": n, "media_frames": n,
+                   "path": p("media", "audio", "narration_lines", f"{lid}.wav"), "file_id": f"file_{lid}"})
+    a2 = [{"id": "a2_amb", "name": "A2 · Ambience", "start": 0, "end": total, "in": 0, "out": total,
            "media_frames": total, "path": p("media", "audio", "ambience", "ambience.wav"), "file_id": "file_amb"}]
-    a4 = [{"id": "a4_music", "name": "music (ducked)", "start": 0, "end": total, "in": 0, "out": total,
+    a4 = [{"id": "a4_music", "name": "A4 · Music (ducked)", "start": 0, "end": total, "in": 0, "out": total,
            "media_frames": total, "path": p("media", "audio", "music", "music_ducked.wav"), "file_id": "file_music"}]
     # Transitions are centred on the cut: the outgoing clip uses the tail half, the incoming the head half.
     xml_trans = []
@@ -1025,8 +1083,36 @@ def build_sequence(bundle, shots, starts, script, durations, total, transitions=
                           "kind": "fade", "effect": "Dip to Black"})
         xml_trans.append({"track": "V1", "start": total - fade_frames, "end": total, "alignment": "end-black",
                           "kind": "fade", "effect": "Dip to Black"})
+    markers = []
+    for ch in chapters:
+        first = next(s for s in shots if s["chapter"] == ch["id"])
+        markers.append({"name": ch["title"], "comment": ch["id"], "frame": first["start"]})
+    # Bins. Alternate takes: rejected video candidates (named <shot>_c<n>) and unchosen narration takes.
+    alt_video = []
+    for f in sorted(p("media", "video", "rejected").glob("*.mp4")):
+        sid = f.stem.rsplit("_", 1)[0]
+        if sid in shot_by_id:
+            alt_video.append({"id": f"alt_{f.stem}", "name": f"Alt video · {f.stem}", "media_frames":
+                              shot_by_id[sid]["gen_frames"], "path": f, "file_id": f"file_alt_{f.stem}"})
+    alt_narration = []
+    for f in sorted(p("media", "audio", "takes").glob("*.wav")):
+        lid = f.stem.rsplit("_take", 1)[0]
+        if lid in durations:
+            alt_narration.append({"id": f"alt_{f.stem}", "name": f"Alt narration · {f.stem}",
+                                  "media_frames": int(round(durations[lid] * fps)), "path": f,
+                                  "file_id": f"file_alt_{f.stem}"})
+    bins = [
+        {"name": "Shots", "clips": v1},
+        {"name": "Titles and labels", "clips": v2},
+        {"name": "Narration lines", "clips": a1},
+        {"name": "Music and ambience", "clips": a2 + a4},
+        {"name": "Alternate takes", "clips": [], "bins": [
+            {"name": "Video", "clips": alt_video},
+            {"name": "Narration", "clips": alt_narration}]},
+    ]
     return {"name": script["title"], "total_frames": total, "size": tuple(size), "transitions": xml_trans,
-            "video": {"V1": v1, "V2": v2}, "audio": {"A1": a1, "A2": a2, "A4": a4}}
+            "video": {"V1": v1, "V2": v2}, "audio": {"A1": a1, "A2": a2, "A4": a4},
+            "markers": markers, "bins": bins}
 
 
 def s10_export(ctx: Ctx, shots, starts, script, durations, total):

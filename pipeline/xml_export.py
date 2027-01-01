@@ -71,11 +71,50 @@ def _transition(track, t):
     return ti
 
 
+def _marker(parent, m):
+    mk = _sub(parent, "marker")
+    _sub(mk, "name", m["name"])
+    _sub(mk, "comment", m.get("comment", ""))
+    _sub(mk, "in", m["frame"])
+    _sub(mk, "out", -1)
+
+
+def _bin_clip(parent, clip):
+    ci = _sub(parent, "clip", id=clip["id"])
+    _sub(ci, "name", clip["name"])
+    _sub(ci, "duration", clip["media_frames"])
+    _rate(ci)
+    f = _sub(ci, "file", id=clip["file_id"])
+    _sub(f, "name", Path(clip["path"]).name)
+    _sub(f, "pathurl", path_uri(clip["path"]))
+    _rate(f)
+    _sub(f, "duration", clip["media_frames"])
+    return ci
+
+
+def _bin(parent, b):
+    bn = _sub(parent, "bin")
+    _sub(bn, "name", b["name"])
+    children = _sub(bn, "children")
+    for sub in b.get("bins", []):
+        _bin(children, sub)
+    for clip in b.get("clips", []):
+        _bin_clip(children, clip)
+    return bn
+
+
 def build_xml_tree(seq: dict) -> ET.ElementTree:
-    """seq = {"name", "total_frames", "video": {"V1": [...], "V2": [...]},
-              "audio": {"A1": [...], "A2": [...], "A4": [...]}}; clip = {id,name,start,end,in,out,path,media_frames,file_id}"""
+    """seq = {"name", "total_frames", "size", "video": {"V1": [...], "V2": [...]},
+              "audio": {"A1": [...], "A2": [...], "A4": [...]}, "transitions", "markers", "bins"};
+    clip = {id,name,start,end,in,out,path,media_frames,file_id}.
+    Layout: xmeml > project > children > (bins, sequence). Markers sit on the sequence."""
     root = ET.Element("xmeml", version="5")
-    s = _sub(root, "sequence", id="sequence-1")
+    project = _sub(root, "project")
+    _sub(project, "name", seq["name"])
+    project_children = _sub(project, "children")
+    for b in seq.get("bins", []):
+        _bin(project_children, b)
+    s = _sub(project_children, "sequence", id="sequence-1")
     _sub(s, "name", seq["name"])
     _sub(s, "duration", seq["total_frames"])
     _rate(s)
@@ -111,6 +150,8 @@ def build_xml_tree(seq: dict) -> ET.ElementTree:
         track = _sub(a, "track")
         for clip in seq["audio"][name]:
             _clip(track, clip, "audio")
+    for m in seq.get("markers", []):
+        _marker(s, m)
     return ET.ElementTree(root)
 
 
@@ -178,7 +219,10 @@ def validate_timeline(xml_path, seq: dict, expected_total_frames: int, tolerance
     for fid, ds in sorted(durations.items()):
         if len(ds) > 1:
             problems.append(f"file {fid} has conflicting durations {sorted(ds)}")
-    seq_dur = int(root.find("sequence/duration").text)
+    seq_el = root.find("project/children/sequence")
+    if seq_el is None:
+        raise ValidationError("timeline XML has no sequence")
+    seq_dur = int(seq_el.findtext("duration"))
     if abs(seq_dur - expected_total_frames) > tolerance:
         problems.append(f"sequence duration {seq_dur} != timing total {expected_total_frames}")
     if problems:

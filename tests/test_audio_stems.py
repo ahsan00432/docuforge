@@ -59,12 +59,20 @@ def test_master_level_is_the_documented_target(tmp_path):
     assert abs(dbfs - (-20.0)) < 0.2, dbfs
 
 
-def test_timeline_narration_is_the_scaled_stem_for_the_whole_timeline(tmp_path):
+def test_timeline_narration_is_one_clip_per_line_sliced_from_the_scaled_stem(tmp_path):
+    """Changed on purpose (item 5): the timeline has one A1 clip per line, and each is an exact slice of the
+    scaled narration stem, so the timeline keeps the preview's level."""
     shot = {"id": "S001", "kind": "silent", "chapter": "C1", "line_id": None, "start": 0, "end": TOTAL,
             "len_frames": TOTAL, "gen_frames": TOTAL + 25, "is_reconstruction": False}
-    seq = S.build_sequence(tmp_path / "project_bundle", [shot], STARTS, {"title": "T", "chapters": [], "lines": [
-        {"id": "L1", "text": "a"}, {"id": "L2", "text": "b"}]}, DURS, TOTAL)
+    script = {"title": "T", "chapters": [], "lines": [{"id": "L1", "text": "a"}, {"id": "L2", "text": "b"}]}
+    b = _bundle(tmp_path)
+    seq = S.build_sequence(b, [shot], STARTS, script, DURS, TOTAL)
     a1 = seq["audio"]["A1"]
-    assert len(a1) == 1
-    assert a1[0]["path"].name == "narration_mix.wav"
-    assert (a1[0]["start"], a1[0]["end"]) == (0, TOTAL)
+    assert [c["id"] for c in a1] == ["a1_L1", "a1_L2"]
+    assert [c["path"].name for c in a1] == ["L1.wav", "L2.wav"]
+    assert [(c["start"], c["end"]) for c in a1] == [(STARTS["L1"], STARTS["L1"] + 48), (STARTS["L2"], STARTS["L2"] + 48)]
+    mix = _read(b, "media/audio/narration_mix.wav")
+    for lid, start in STARTS.items():
+        line = _read(b, f"media/audio/narration_lines/{lid}.wav")
+        assert len(line) == 48 * S.SPS
+        assert np.max(np.abs(line - mix[start * S.SPS:start * S.SPS + len(line)])) < 1e-6, lid
