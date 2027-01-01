@@ -7,6 +7,7 @@ topic: null              # REQUIRED
 language: null           # REQUIRED: en | hi | ur
 sources: []              # REQUIRED: files or URLs; facts may only come from these
 length_minutes: null     # REQUIRED
+aspect: "16:9"          # 16:9 | 9:16 | 1:1 (overridden by --aspect or ASPECT in run.py)
 
 chapters: 3              # must equal the number of chapters in the script (checked)
 target_seconds: [60, 70] # runtime target; a flag is raised outside this range

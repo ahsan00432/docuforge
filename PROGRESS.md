@@ -8,7 +8,7 @@ Last updated: 2026-12-31 (local, Asia/Karachi), after the section 5 commit `0344
 
 - Multilingual work (English, Hindi, Urdu) is in progress. Sections 1 to 6 are committed or ready to commit; sections 7 to 9 are open (see Next).
 - Dry run exits 0 in `en`, `hi` and `ur` on the final code (each into its own folder, about 3 minutes each).
-- Full test suite: 208 passed on the final code (about 4 minutes).
+- Full test suite: 218 passed after item 1 (about 4.5 minutes).
 - `origin/main` is at `af3b1e8` (pushed bug-fix pass). All commits below are local and NOT pushed.
 
 ## Done (multilingual, local commits in order)
@@ -19,6 +19,11 @@ Last updated: 2026-12-31 (local, Asia/Karachi), after the section 5 commit `0344
 - Section 4 `fd9ad7d`: pinned Noto Sans Devanagari and Noto Nastaliq Urdu with OFL licences (`fonts/`, `fonts/FONTS.json`). Raqm required. Missing font is an error, never a DejaVu fallback. Titles and labels are clipping- and glyph-checked.
 - Section 5 `03448a1`: voice source per language. Urdu from `recordings/ur/<line_id>.wav` only. No silent fallback. Stub recognizer fixed to read each line in its own language.
 - Section 6 (this commit): per-language output folders (`project_bundle_hi`, `temp_hi`, `releases_hi`; English keeps the original names). Per-language README with caption font settings. SRT and XML are UTF-8.
+
+## Current task: DocuForge settings, aspect, GPU, visual engines, Premiere project
+
+- Item 1 (settings and CLI, aspect accepted): done in this commit. ASPECT in run.py block, `--aspect`, config.yaml `aspect`, precedence CLI > block > config, printed and recorded, aspect in the hashes of keyframes, generated clips, titles, labels, preview and export. 9:16 and 1:1 are refused for dry runs until item 2 (layout) exists.
+- Items 2, 5, 4, 3: not started.
 
 ## Failing
 

@@ -26,6 +26,7 @@ sys.path.insert(0, str(ROOT))
 
 from pipeline import stages as S  # noqa: E402
 from pipeline.layout import layout_for  # noqa: E402
+from pipeline.aspect import ASPECTS, DEFAULT as DEFAULT_ASPECT  # noqa: E402
 from pipeline.errors import GateRequired  # noqa: E402
 from pipeline.resources import preflight  # noqa: E402
 from pipeline.state import Manifest, save_json_atomic  # noqa: E402
@@ -35,6 +36,7 @@ PROMPT = ""            # documentary idea, may be multi-line
 LANGUAGE = None        # "en" | "hi" | "ur"
 SOURCES = []           # files or URLs
 LENGTH_MINUTES = None
+ASPECT = None         # "16:9" | "9:16" | "1:1"; empty = use config.yaml (default 16:9)
 # =====================
 # Precedence: command line (--prompt, --prompt-file, --language) > the block above > config.yaml.
 # Empty values ("", None, []) do not override the next level down.
@@ -88,8 +90,9 @@ def resolve_settings(cli: dict, block: dict, cfg: dict) -> dict:
     language = pick("language", cli.get("language"), block.get("LANGUAGE"), cfg.get("language"), None)
     sources = pick("sources", None, block.get("SOURCES"), cfg.get("sources"), [])
     length = pick("length_minutes", None, block.get("LENGTH_MINUTES"), cfg.get("length_minutes"), None)
+    aspect = pick("aspect", cli.get("aspect"), block.get("ASPECT"), cfg.get("aspect"), DEFAULT_ASPECT)
     return {"prompt": prompt, "language": language, "sources": list(sources), "length_minutes": length,
-            "origin": origin}
+            "aspect": aspect, "origin": origin}
 
 
 def check_settings(s: dict) -> list:
@@ -100,6 +103,8 @@ def check_settings(s: dict) -> list:
     length = s["length_minutes"]
     if length is not None and (isinstance(length, bool) or not isinstance(length, (int, float)) or length <= 0):
         errors.append(f"length_minutes must be a positive number of minutes, got {length!r}")
+    if s["aspect"] not in ASPECTS:
+        errors.append(f"aspect '{s['aspect']}' is not valid; use one of: {', '.join(ASPECTS)}")
     for src in s["sources"]:
         if not str(src).startswith(("http://", "https://")) and not Path(src).exists():
             errors.append(f"source not found: {src}")
@@ -114,7 +119,8 @@ def describe_settings(s: dict) -> list:
              f"  prompt: {len(s['prompt'])} chars ({o['prompt']})",
              f"  sources: {len(s['sources'])} ({o['sources']})",
              f"  length_minutes: {s['length_minutes'] if s['length_minutes'] is not None else '(not set)'} "
-             f"({o['length_minutes']})"]
+             f"({o['length_minutes']})",
+             f"  aspect: {s['aspect']} ({o['aspect']})"]
     if s["prompt"]:
         lines.append("  warning: PROMPT is not yet used; the script is the built-in fixture in this build")
     return lines
@@ -124,6 +130,7 @@ def record_settings(manifest, s: dict):
     """Write the effective settings into the manifest. The prompt itself is stored only as a hash."""
     manifest.data["settings"] = {
         "language": s["language"], "sources": list(s["sources"]), "length_minutes": s["length_minutes"],
+        "aspect": s["aspect"],
         "prompt_sha256": hashlib.sha256(s["prompt"].encode("utf-8")).hexdigest() if s["prompt"] else "",
         "prompt_chars": len(s["prompt"]), "origin": dict(s["origin"]),
     }
@@ -161,7 +168,8 @@ def bundle_is_dry_run(bundle: Path, manifest: Manifest) -> bool:
 def existing_bundle_ctx(args, cfg, bundle, temp, log):
     manifest = Manifest(bundle)
     ctx = S.Ctx(bundle=bundle, temp=temp, cfg=cfg, manifest=manifest, fixtures=ROOT / "fixtures",
-                dry_run=bundle_is_dry_run(bundle, manifest), auto_approve=False, log=log)
+                dry_run=bundle_is_dry_run(bundle, manifest), auto_approve=False, log=log,
+                settings=manifest.data.get("settings", {}))   # the bundle's own recorded settings
     ctx.flags = load_flags(bundle)
     return ctx
 
@@ -232,20 +240,27 @@ def cmd_dry_run(args, cfg, bundle, temp, out, settings) -> int:
     return 0
 
 
-def main(argv=None) -> int:
+def build_parser():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("command", choices=["preflight", "dry-run", "run", "resume", "export", "package", "approve"])
     ap.add_argument("gate", nargs="?", help="for approve: facts_and_script | visual_bible | candidates")
     ap.add_argument("--out", help="output root (default: /kaggle/working or ./out)")
     ap.add_argument("--prompt", help="documentary idea (overrides PROMPT in run.py)")
     ap.add_argument("--prompt-file", help="read the documentary idea from a text file")
-    ap.add_argument("--language", help="en | hi | ur (overrides LANGUAGE in run.py)")
+    ap.add_argument("--language", choices=list(LANGUAGES), help="en | hi | ur (overrides LANGUAGE in run.py)")
+    ap.add_argument("--aspect", choices=list(ASPECTS), help="16:9 | 9:16 | 1:1 (overrides ASPECT in run.py)")
+    return ap
+
+
+def main(argv=None) -> int:
+    ap = build_parser()
     args = ap.parse_args(argv)
 
     cfg = yaml.safe_load((ROOT / "config.yaml").read_text(encoding="utf-8"))
-    settings = resolve_settings({"prompt": args.prompt, "prompt_file": args.prompt_file, "language": args.language},
+    settings = resolve_settings({"prompt": args.prompt, "prompt_file": args.prompt_file, "language": args.language,
+                                 "aspect": args.aspect},
                                 {"PROMPT": PROMPT, "LANGUAGE": LANGUAGE, "SOURCES": SOURCES,
-                                 "LENGTH_MINUTES": LENGTH_MINUTES}, cfg)
+                                 "LENGTH_MINUTES": LENGTH_MINUTES, "ASPECT": ASPECT}, cfg)
     problems = check_settings(settings)
     if problems:
         for p in problems:
@@ -259,6 +274,7 @@ def main(argv=None) -> int:
     cfg["language"] = settings["language"]
     cfg["sources"] = settings["sources"]
     cfg["length_minutes"] = settings["length_minutes"]
+    cfg["aspect"] = settings["aspect"]
     out = Path(args.out) if args.out else default_out()
     bundle, temp, _releases = layout_for(out, cfg["language"] or "en")   # one bundle and archive set per language
 
@@ -278,6 +294,10 @@ def main(argv=None) -> int:
         return 0
 
     if args.command == "dry-run":
+        if settings["aspect"] != DEFAULT_ASPECT:
+            print(f"aspect {settings['aspect']} is recorded, but frames are not laid out for it yet; "
+                  "use 16:9 for now (aspect layout is the next step).")
+            return 2
         return cmd_dry_run(args, cfg, bundle, temp, out, settings)
 
     missing = check_required(cfg)

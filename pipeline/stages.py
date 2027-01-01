@@ -84,7 +84,8 @@ def finish_inputs(ctx: "Ctx", shots, total):
     and the audio mix."""
     clips = {s["id"]: file_digest(ctx.p("media", "video", "selected", f"{s['id']}.mp4")) for s in shots}
     return [total, [[s["id"], s["media_in"], s["len_frames"]] for s in shots], transitions_for(ctx, shots),
-            fade_frames(ctx.cfg), clips, file_digest(ctx.p("media", "audio", "mix_master.wav")), VIDEO_VERSION]
+            fade_frames(ctx.cfg), clips, file_digest(ctx.p("media", "audio", "mix_master.wav")), VIDEO_VERSION,
+            aspect_of(ctx)]
 
 
 def sound_inputs(ctx: "Ctx", name, starts, total, durations):
@@ -100,7 +101,7 @@ def export_inputs(ctx: "Ctx", seq):
         for clips in tracks.values():
             for c in clips:
                 contents[c["id"]] = file_digest(c["path"])
-    return [seq, contents]
+    return [seq, contents, aspect_of(ctx)]
 
 
 def transitions_for(ctx_or_cfg, shots):
@@ -333,6 +334,11 @@ def check_renderer_settings(cfg: dict):
         raise ValidationError("handle_sec is too short for the transitions (each needs half from each clip)")
     if not 1 <= cfg["candidates_default"] <= cfg["candidates_max"] <= 3:
         raise ValidationError("candidates need 1 <= candidates_default <= candidates_max <= 3 (three renderers)")
+
+
+def aspect_of(ctx: Ctx) -> str:
+    """Effective aspect ratio: command line / run.py block / config.yaml, default 16:9."""
+    return ctx.settings.get("aspect") or ctx.cfg.get("aspect") or "16:9"
 
 
 def ctx_language(ctx: Ctx) -> str:
@@ -584,7 +590,7 @@ def render_keyframe(shot, path):
 def s05_keyframes(ctx: Ctx, shots, vb):
     for shot in shots:
         out = ctx.p("media", "keyframes", f"{shot['id']}.png")
-        run_step(ctx.manifest, f"s05_keyframe:{shot['id']}", [shot, vb], out,
+        run_step(ctx.manifest, f"s05_keyframe:{shot['id']}", [shot, vb, aspect_of(ctx)], out,
                  lambda tmp, s=shot: render_keyframe(s, tmp), qa.validate_png,
                  min_bytes=ctx.cfg["min_bytes"]["png"])
     ctx.flag("keyframes", STUB_NOTES["keyframes"])
@@ -745,7 +751,7 @@ def s06_video(ctx: Ctx, shots, kf_hashes):
         sid = shot["id"]
         kf = ctx.p("media", "keyframes", f"{sid}.png")
         gen_out = _video_index_path(ctx, sid)
-        gen_inputs = [kf_hashes[sid], shot["gen_frames"], shot["seed"], VIDEO_VERSION]
+        gen_inputs = [kf_hashes[sid], shot["gen_frames"], shot["seed"], VIDEO_VERSION, aspect_of(ctx)]
 
         def produce(tmp, shot=shot, kf=kf, sid=sid):
             _clear_shot_outputs(ctx, sid)
@@ -833,12 +839,13 @@ def s07_graphics(ctx: Ctx, script: dict):
     title = script["title"]
     for ch in script["chapters"]:
         out = ctx.p("media", "graphics", f"title_{ch['id']}.png")
-        run_step(ctx.manifest, f"s07_title:{ch['id']}", [ch, title, p.code, p.font_regular, p.font_bold], out,
+        run_step(ctx.manifest, f"s07_title:{ch['id']}", [ch, title, p.code, p.font_regular, p.font_bold,
+                                                         aspect_of(ctx)], out,
                  lambda tmp, ch=ch: render_title(ch, title, tmp, p), qa.validate_png,
                  min_bytes=ctx.cfg["min_bytes"]["png"])
     out = ctx.p("media", "graphics", "label_ai_reconstruction.png")
     label = p.label_ai_reconstruction
-    run_step(ctx.manifest, "s07_label", [label, "v2", p.code, p.font_bold], out,
+    run_step(ctx.manifest, "s07_label", [label, "v2", p.code, p.font_bold, aspect_of(ctx)], out,
              lambda tmp: render_label(tmp, label, p), lambda path: Image.open(path).size == (W, H), min_bytes=1000)
     ctx.flag("graphics", STUB_NOTES["text"])
     if p.placeholder:
