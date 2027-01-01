@@ -406,7 +406,7 @@ def stub_asr(text: str, attempt: int, line_id: str):
 
 
 def best_take(line_id, speech, idx, tts, seed_base, language="en"):
-    ref = qa.words_for_compare(speech)
+    ref = qa.words_for_compare(speech, language)
     allowed = qa.allowed_errors(len(ref), tts["max_wer"])
     best = None
     attempts = []
@@ -414,6 +414,7 @@ def best_take(line_id, speech, idx, tts, seed_base, language="en"):
         seed = seed_base + idx * 100 + (attempt - 1) * tts["seed_step"]
         wav = stub_tts(speech, seed)
         hyp = stub_asr(speech, attempt, line_id)
+        hyp = [tok for w in hyp for tok in qa.words_for_compare(w, language)]   # same normalization as the reference
         errs = qa.word_errors(ref, hyp)
         rms = float(np.sqrt(np.mean(wav.astype(np.float64) ** 2)))
         peak = float(np.max(np.abs(wav)))

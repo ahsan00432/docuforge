@@ -21,8 +21,9 @@ def normalize_for_speech(text: str, language: str = "en") -> str:
     return profile(language).read_number(text)
 
 
-def words_for_compare(text: str):
-    return re.findall(r"\w+", normalize_for_speech(text).lower())
+def words_for_compare(text: str, language: str = "en"):
+    from .textnorm import tokens
+    return tokens(normalize_for_speech(text, language), language)
 
 
 def word_errors(ref, hyp) -> int:

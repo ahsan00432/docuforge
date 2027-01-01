@@ -108,6 +108,7 @@ class Profile:
     fixture_script: str
     placeholder: bool            # True: the translated fixture is not reviewed by a native speaker
     read_number: Callable[[str], str]
+    letter_variants: dict        # letter forms mapped to one form before comparison (Urdu: Arabic -> Urdu forms)
 
 
 PROFILES = {
@@ -118,7 +119,7 @@ PROFILES = {
         digits="ascii", sentence_end=(".", "!", "?"), clause_marks=(",", ";", ":"),
         subtitle_max_chars=SUBTITLE_MAX_CHARS, subtitle_max_lines=SUBTITLE_MAX_LINES,
         label_ai_reconstruction="AI RECONSTRUCTION", fixture_script="sample_script.json",
-        placeholder=False, read_number=en_speech,
+        placeholder=False, read_number=en_speech, letter_variants={},
     ),
     "hi": Profile(
         code="hi", name="Hindi", direction="ltr", shaping_language="hi",
@@ -128,7 +129,7 @@ PROFILES = {
         digits="devanagari", sentence_end=("।", "?", "!"), clause_marks=(",",),
         subtitle_max_chars=SUBTITLE_MAX_CHARS, subtitle_max_lines=SUBTITLE_MAX_LINES,
         label_ai_reconstruction="एआई पुनर्निर्माण", fixture_script="sample_script_hi.json",
-        placeholder=True, read_number=native_digits(HINDI_DIGITS),
+        placeholder=True, read_number=native_digits(HINDI_DIGITS), letter_variants={},
     ),
     "ur": Profile(
         code="ur", name="Urdu", direction="rtl", shaping_language="ur",
@@ -139,6 +140,7 @@ PROFILES = {
         subtitle_max_chars=SUBTITLE_MAX_CHARS, subtitle_max_lines=SUBTITLE_MAX_LINES,
         label_ai_reconstruction="اے آئی تعمیرِ نو", fixture_script="sample_script_ur.json",
         placeholder=True, read_number=native_digits(URDU_DIGITS),
+        letter_variants={"\u064A": "\u06CC", "\u0643": "\u06A9"},   # Arabic yeh, kaf -> Urdu yeh, keheh
     ),
 }
 
