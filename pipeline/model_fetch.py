@@ -9,6 +9,7 @@ Rules (from the spec):
 - a download that fails its checks is deleted, not kept.
 """
 import hashlib
+import json
 import os
 import shutil
 import time
@@ -19,6 +20,7 @@ from pathlib import Path
 
 HF_BASE = "https://huggingface.co"
 DEFAULT_MODELS_DIR = Path("/kaggle/temp/models")
+CHECKSUMS_NAME = ".docuforge_hashes.json"   # stored in the models folder, never in the output folder
 CHUNK = 1 << 20
 
 
@@ -142,6 +144,36 @@ def _sha256(path: Path) -> str:
     return h.hexdigest()
 
 
+def load_checksums(models_dir: Path) -> dict:
+    """Measured size and sha256 of every downloaded model file, keyed by '<name>/<file path>'."""
+    p = Path(models_dir) / CHECKSUMS_NAME
+    if not p.exists():
+        return {}
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return {}
+
+
+def save_checksums(models_dir: Path, data: dict) -> None:
+    from .state import save_json_atomic
+    save_json_atomic(Path(models_dir) / CHECKSUMS_NAME, data)
+
+
+def _file_is_valid(dest: Path, expected_size=None, expected_sha256=None) -> bool:
+    if not dest.exists() or not dest.is_file():
+        return False
+    try:
+        if expected_size is not None and dest.stat().st_size != expected_size:
+            return False
+        if expected_sha256 is not None and _sha256(dest) != expected_sha256:
+            return False
+    except OSError:
+        return False
+    return True
+
+
 def _get(url: str, range_from: int, opener):
     req = urllib.request.Request(url, headers=_headers(range_from))
     return opener(req)
@@ -203,29 +235,71 @@ def fetch_file(url: str, dest: Path, *, expected_size=None, expected_sha256=None
 
 
 def fetch_model(spec: ModelSpec, models_dir: Path = DEFAULT_MODELS_DIR, *, opener=urllib.request.urlopen,
-                sleep=time.sleep, log=print, allowed_location: str = "") -> dict:
-    """Download every file of one manifest entry. Refuses the licence-excluded regions for HunyuanVideo."""
+                sleep=time.sleep, log=print, allowed_location: str = "", checksums: dict = None) -> dict:
+    """Download every file of one manifest entry, resuming partial files and re-downloading corrupt ones.
+
+    Refuses the licence-excluded regions for HunyuanVideo. `checksums` (from load_checksums) is updated and
+    saved atomically after each file so a later session can verify files whose manifest sha256 is unknown.
+    """
     if spec.name == "hunyuan_i2v" and allowed_location.upper() in ("EU", "UK", "KR", "GB", "EEA"):
         raise FetchError("HunyuanVideo licence excludes the EU, UK and South Korea: not downloaded")
-    target = Path(models_dir) / spec.name
-    known = [f.size_bytes for f in spec.files if f.size_bytes is not None]
-    if spec.repo_total_bytes and len(known) != len(spec.files):
-        need = spec.repo_total_bytes     # repo total is the safe upper bound when file sizes are unknown
-    else:
-        need = sum(known)
-    check_disk(target, need)
-    log(f"model {spec.name}: {spec.repo} @ {spec.revision[:12]} (auth {'yes' if hf_token() else 'no'})")
+    models_dir = Path(models_dir)
+    checksums = load_checksums(models_dir) if checksums is None else checksums
+    target = models_dir / spec.name
+
+    def expected_for(f):
+        saved = checksums.get(f"{spec.name}/{f.path}")
+        if not isinstance(saved, dict):
+            saved = {}
+        return (f.size_bytes if f.size_bytes is not None else saved.get("size"),
+                f.sha256 if f.sha256 is not None else saved.get("sha256"))
+
+    missing = [(f, *expected_for(f)) for f in spec.files
+               if not _file_is_valid(target / f.path, *expected_for(f))]
+    need = sum((sz if sz is not None else spec.repo_total_bytes or 0) for _, sz, _ in missing)
+    if need:
+        check_disk(target, need)
+    log(f"model {spec.name}: {spec.repo} @ {spec.revision[:12]} "
+        f"(auth {'yes' if hf_token() else 'no'}, {len(spec.files) - len(missing)}/{len(spec.files)} files valid)")
     results = []
     for f in spec.files:
-        url = file_url(spec, f.path)
-        r = fetch_file(url, target / f.path, expected_size=f.size_bytes, expected_sha256=f.sha256,
+        rel = f"{spec.name}/{f.path}"
+        exp_size, exp_sha = expected_for(f)
+        dest = target / f.path
+        corrupt = dest.exists() and not _file_is_valid(dest, exp_size, exp_sha)
+        if corrupt:
+            log(f"  {rel}: corrupt or changed file; re-downloading")
+            dest.unlink()
+        r = fetch_file(file_url(spec, f.path), dest, expected_size=exp_size, expected_sha256=exp_sha,
                        opener=opener, sleep=sleep, log=log)
-        results.append({"file": f.path, **r})
+        status = "reused" if r.get("reused") else ("resumed" if r.get("resumed")
+                                                   else ("redownloaded" if corrupt else "downloaded"))
+        checksums[rel] = {"size": r["bytes"], "sha256": r["sha256"]}
+        save_checksums(models_dir, checksums)
+        results.append({"file": f.path, "status": status, **r})
     total = sum(r["bytes"] for r in results)
     secs = round(sum(r["seconds"] for r in results), 2)
     log(f"model {spec.name}: {len(results)} files, {total / 2**30:.3f} GB, {secs}s")
     return {"name": spec.name, "stage": spec.stage, "repo": spec.repo, "revision": spec.revision,
             "license": spec.license, "bytes": total, "seconds": secs, "files": results}
+
+
+def resume_models(specs=MANIFEST, models_dir: Path = DEFAULT_MODELS_DIR, *, only_started: bool = True,
+                  opener=urllib.request.urlopen, sleep=time.sleep, log=print, allowed_location: str = "") -> dict:
+    """Resume downloads that a previous session started: reuse valid files, resume .part, fix corrupt ones."""
+    models_dir = Path(models_dir)
+    checksums = load_checksums(models_dir)
+    summary = {"reused": [], "resumed": [], "downloaded": [], "redownloaded": []}
+    for spec in specs:
+        target = models_dir / spec.name
+        started = (not only_started) or target.exists() or any(k.startswith(spec.name + "/") for k in checksums)
+        if not started:
+            continue
+        report = fetch_model(spec, models_dir, opener=opener, sleep=sleep, log=log,
+                             allowed_location=allowed_location, checksums=checksums)
+        for fr in report["files"]:
+            summary[fr["status"]].append(f"{spec.name}/{fr['file']}")
+    return summary
 
 
 def check_manifest_shape() -> list:

@@ -25,6 +25,7 @@ from pathlib import Path
 KAGGLE_TEMP = Path("/kaggle/temp")
 REPO_DIR = Path("/kaggle/working/docuforge")
 VENV_DIR = KAGGLE_TEMP / ".venv"
+MODELS_DIR = KAGGLE_TEMP / "models"
 OUT_DIR = Path("/kaggle/working/out")
 VALID_RES = ("360p", "480p")
 VALID_LANG = ("en", "hi", "ur")
@@ -237,6 +238,19 @@ def install_requirements(py: str, repo: Path, reuse_torch: bool) -> None:
         log("installing torch with the requirements (no usable CUDA torch found)")
     subprocess.run([py, "-m", "pip", "install", "-q", "--upgrade", "pip"], check=True)
     subprocess.run([py, "-m", "pip", "install", "-q", "-r", str(target)], check=True)
+
+
+def resume_model_downloads(models_dir: Path = None, log=log) -> dict:
+    """Resume partial model downloads in /kaggle/temp/models; never put models in the output folder."""
+    models_dir = Path(models_dir) if models_dir is not None else MODELS_DIR
+    repo = str(REPO_DIR)
+    if repo not in sys.path:
+        sys.path.insert(0, repo)
+    from pipeline import model_fetch
+    summary = model_fetch.resume_models(models_dir=models_dir, log=log)
+    log(f"models reused: {len(summary['reused'])}, resumed: {len(summary['resumed'])}, "
+        f"downloaded: {len(summary['downloaded'])}, re-downloaded (corrupt): {len(summary['redownloaded'])}")
+    return summary
 
 
 def run_pipeline(py: str, repo: Path, prompt: str, language: str, aspect: str, out: Path) -> int:

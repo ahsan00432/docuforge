@@ -170,3 +170,53 @@ def test_no_model_is_used_without_a_file_list():
     for s in M.MANIFEST:
         assert s.files, s.name
         assert all(not f.path.startswith("/") and ".." not in f.path for f in s.files), s.name
+
+
+# ---------- cross-session model resume ----------
+def _spec(*paths):
+    return M.ModelSpec(name="t", stage="x", repo="repo", revision="a" * 40, license="mit",
+                       files=tuple(M.ModelFile(p) for p in paths))
+
+
+def test_checksum_sidecar_detects_a_corrupt_file_and_redownloads_only_it(server, tmp_path, monkeypatch):
+    data = _Handler.files["/repo/resolve/rev/model.bin"]
+    models = tmp_path / "models"
+    dest = models / "t" / "model.bin"
+    dest.parent.mkdir(parents=True)
+    dest.write_bytes(data)
+    checksums = M.load_checksums(models)
+    checksums["t/model.bin"] = {"size": len(data), "sha256": _sha(data)}
+    M.save_checksums(models, checksums)
+
+    dest.write_bytes(b"CORRUPT")                  # damaged between sessions
+    monkeypatch.setattr(M, "file_url", lambda s, p: server + "/repo/resolve/rev/" + p)
+    rep = M.fetch_model(_spec("model.bin"), models, sleep=lambda s: None)
+    assert dest.read_bytes() == data
+    assert rep["files"][0]["status"] == "redownloaded"
+    assert M.load_checksums(models)["t/model.bin"]["sha256"] == _sha(data)
+    assert not list(models.rglob("*.tmp"))
+
+
+def test_resume_models_resumes_partial_and_skips_valid_files(server, tmp_path, monkeypatch):
+    data = _Handler.files["/repo/resolve/rev/model.bin"]
+    models = tmp_path / "models"
+    good = models / "t" / "model.bin"
+    good.parent.mkdir(parents=True)
+    good.write_bytes(data)
+    M.save_checksums(models, {"t/model.bin": {"size": len(data), "sha256": _sha(data)}})
+    partial = models / "u" / "model.bin.part"
+    partial.parent.mkdir(parents=True)
+    partial.write_bytes(data[:100_000])
+
+    spec_t = M.ModelSpec(name="t", stage="x", repo="repo", revision="a" * 40, license="mit",
+                         files=(M.ModelFile("model.bin"),))
+    spec_u = M.ModelSpec(name="u", stage="x", repo="repo", revision="a" * 40, license="mit",
+                         files=(M.ModelFile("model.bin"),))
+    spec_v = M.ModelSpec(name="v", stage="x", repo="repo", revision="a" * 40, license="mit",
+                         files=(M.ModelFile("model.bin"),))
+    monkeypatch.setattr(M, "file_url", lambda s, p: server + "/repo/resolve/rev/" + p)
+    summary = M.resume_models([spec_t, spec_u, spec_v], models, sleep=lambda s: None)
+    assert good.read_bytes() == data
+    assert (models / "u" / "model.bin").read_bytes() == data and not partial.exists()
+    assert not (models / "v" / "model.bin").exists(), "an unstarted model is not downloaded at startup"
+    assert "t/model.bin" in summary["reused"] and "u/model.bin" in summary["resumed"]

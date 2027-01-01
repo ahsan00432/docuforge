@@ -170,3 +170,23 @@ def test_rebuilding_venv_never_touches_the_output_folder(tmp_path, monkeypatch):
     K.rebuild_venv(venv)
     assert not venv.exists()
     assert (out / "project_manifest.json").read_text() == '{"steps": {}}'
+
+
+def test_model_resume_uses_temp_models_and_logs_reused_restored_rebuilt(tmp_path, monkeypatch):
+    monkeypatch.setattr(K, "MODELS_DIR", tmp_path / "temp" / "models")
+    assert K.OUT_DIR not in K.MODELS_DIR.parents
+    seen = {}
+    class FakeFetch:
+        @staticmethod
+        def resume_models(**kw):
+            seen.update(kw)
+            return {"reused": ["kokoro/config.json"], "resumed": ["kokoro/kokoro-v1_0.pth"],
+                    "downloaded": [], "redownloaded": []}
+    monkeypatch.setitem(sys.modules, "pipeline.model_fetch", FakeFetch)
+    monkeypatch.setitem(sys.modules, "pipeline", type(sys)("pipeline"))
+    logs = []
+    summary = K.resume_model_downloads(log=logs.append)
+    assert summary["resumed"] == ["kokoro/kokoro-v1_0.pth"]
+    assert seen["models_dir"] == tmp_path / "temp" / "models"
+    joined = " ".join(logs)
+    assert "reused" in joined and "resumed" in joined
