@@ -24,6 +24,7 @@ from . import package as pkg
 from . import qa, timing, xml_export
 from .errors import GateRequired, ValidationError
 from .resources import find_bin
+from .graphics import load_font, render_label, render_title, require_raqm, shorten_to_fit  # noqa: F401
 from .state import Manifest, mark_status, run_step, save_json_atomic, sha256_of
 
 SR = 48000
@@ -40,7 +41,8 @@ STUB_NOTES = {
     "upscale": "Real-ESRGAN upscale skipped. Clips are rendered at 1920x1080 by ffmpeg from 1280x720 keyframes (no AI upscaling).",
     "music": "Generated chord pad, not licensed music. Ambience is generated brown noise.",
     "lufs": "Loudness is RMS-normalised only; LUFS not measured (no pyloudnorm).",
-    "text": "Hindi/Urdu text shaping not implemented (no raqm / arabic-reshaper). Only English is wired.",
+    "text": "Titles and labels are drawn with Raqm shaping and the pinned font for each language; glyph coverage "
+            "and frame clipping are checked. Not yet checked by a native speaker on a real render.",
 }
 
 
@@ -738,40 +740,22 @@ def s06_video(ctx: Ctx, shots, kf_hashes):
 
 
 # ---------------------------------------------------------------- stage 7: graphics
-def render_title(chapter, title, path):
-    """Transparent title card: only the text is drawn, so the footage underneath stays visible."""
-    im = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    d = ImageDraw.Draw(im)
-    big, small = ImageFont.truetype(FONT_B, 96), ImageFont.truetype(FONT_R, 44)
-    for dx, dy in ((4, 4), (2, 2)):   # soft shadow for legibility over bright footage
-        d.text((W // 2 + dx, H // 2 - 40 + dy), chapter["title"], font=big, fill=(0, 0, 0, 170), anchor="mm")
-        d.text((W // 2 + dx, H // 2 + 60 + dy), title, font=small, fill=(0, 0, 0, 170), anchor="mm")
-    d.text((W // 2, H // 2 - 40), chapter["title"], font=big, fill=(224, 184, 114, 255), anchor="mm")
-    d.text((W // 2, H // 2 + 60), title, font=small, fill=(200, 210, 220, 255), anchor="mm")
-    im.save(path, format="PNG")
-
-
-def render_label(path, text="AI RECONSTRUCTION"):
-    im = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    d = ImageDraw.Draw(im)
-    f = ImageFont.truetype(FONT_B, 36)
-    d.rounded_rectangle((60, H - 120, 60 + 520, H - 60), radius=12, fill=(0, 0, 0, 170))
-    d.text((90, H - 105), text, font=f, fill=(255, 255, 255, 255))
-    im.save(path, format="PNG")
-
-
 def s07_graphics(ctx: Ctx, script: dict):
+    p = languages.profile(ctx_language(ctx))
+    require_raqm()                                   # fails before any picture is drawn
     title = script["title"]
     for ch in script["chapters"]:
         out = ctx.p("media", "graphics", f"title_{ch['id']}.png")
-        run_step(ctx.manifest, f"s07_title:{ch['id']}", [ch, title], out,
-                 lambda tmp, ch=ch: render_title(ch, title, tmp), qa.validate_png,
+        run_step(ctx.manifest, f"s07_title:{ch['id']}", [ch, title, p.code, p.font_regular, p.font_bold], out,
+                 lambda tmp, ch=ch: render_title(ch, title, tmp, p), qa.validate_png,
                  min_bytes=ctx.cfg["min_bytes"]["png"])
     out = ctx.p("media", "graphics", "label_ai_reconstruction.png")
-    label = languages.profile(ctx_language(ctx)).label_ai_reconstruction
-    run_step(ctx.manifest, "s07_label", [label, "v1"], out, lambda tmp: render_label(tmp, label),
-             lambda p: Image.open(p).size == (W, H), min_bytes=1000)
+    label = p.label_ai_reconstruction
+    run_step(ctx.manifest, "s07_label", [label, "v2", p.code, p.font_bold], out,
+             lambda tmp: render_label(tmp, label, p), lambda path: Image.open(path).size == (W, H), min_bytes=1000)
     ctx.flag("graphics", STUB_NOTES["text"])
+    if p.placeholder:
+        ctx.flag("graphics", f"{p.name} text is a placeholder translation; a native speaker must review it")
 
 
 # ---------------------------------------------------------------- stage 8: sound
@@ -1019,13 +1003,17 @@ def _contact_sheet(ctx: Ctx):
     rows = (len(files) + cols - 1) // cols
     sheet = Image.new("RGB", (cols * tw, rows * (th + 24)), (20, 20, 20))
     d = ImageDraw.Draw(sheet)
-    f = ImageFont.truetype(FONT_R, 16)
+    lang = languages.profile(ctx_language(ctx))
+    f = load_font(lang, 16)
     for i, p in enumerate(files):
         with Image.open(p) as im:
             t = im.convert("RGB").resize((tw, th))
         x, y = (i % cols) * tw, (i // cols) * (th + 24)
         sheet.paste(t, (x, y))
-        d.text((x + 6, y + th + 3), p.stem, font=f, fill=(230, 230, 230))
+        label = shorten_to_fit(p.stem, f, tw - 12)
+        if label != p.stem:
+            ctx.flag("contact_sheet", f"label {p.stem} shortened to fit its tile")
+        d.text((x + 6, y + th + 3), label, font=f, fill=(230, 230, 230))
     sheet.save(ctx.bundle / "contact_sheet.jpg", format="JPEG", quality=88)
 
 

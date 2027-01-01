@@ -1,0 +1,23 @@
+{
+  "note": "Pinned fonts for Hindi and Urdu text on pictures (section 4). Checked by tests/test_graphics.py. Downloaded from the Google Fonts repository (Noto, SIL Open Font License 1.1).",
+  "fonts": [
+    {
+      "family": "Noto Sans Devanagari",
+      "file": "fonts/NotoSansDevanagari/NotoSansDevanagari[wdth,wght].ttf",
+      "sha256": "14ec4af41f27482216d1c2229f417ff9b1425e1babb014e57d1d40d03229853e",
+      "licence": "OFL-1.1",
+      "licence_file": "fonts/NotoSansDevanagari/OFL.txt",
+      "source": "https://github.com/google/fonts/tree/main/ofl/notosansdevanagari",
+      "used_for": "hi"
+    },
+    {
+      "family": "Noto Nastaliq Urdu",
+      "file": "fonts/NotoNastaliqUrdu/NotoNastaliqUrdu[wght].ttf",
+      "sha256": "98a4787f34eb6fde57fb9a1121a8f216301196ab0da98ea110cad581be8abbcd",
+      "licence": "OFL-1.1",
+      "licence_file": "fonts/NotoNastaliqUrdu/OFL.txt",
+      "source": "https://github.com/google/fonts/tree/main/ofl/notonastaliqurdu",
+      "used_for": "ur"
+    }
+  ]
+}
