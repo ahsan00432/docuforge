@@ -138,3 +138,68 @@ def copy_without_overwrite(src_out: Path, dst_out: Path, log=print) -> dict:
             os.replace(tmp, dst)
             stats["copied"] += 1
     return stats
+
+
+# ---------------------------------------------------------------- VERIFY
+# Pipeline order of the step families (keys look like "<family>" or "<family>:<item>").
+STAGE_ORDER = ("s01_research", "s02_script", "s02b_visual_bible", "s03_narration", "s04_shots",
+               "s05_keyframe", "s06_gen", "s06_select", "s07_title", "s07_label", "s08_sound", "s08_line",
+               "s09_finish", "s10_export")
+
+
+def _family(key: str) -> str:
+    return key.split(":", 1)[0]
+
+
+def _rank(key: str) -> int:
+    fam = _family(key)
+    return STAGE_ORDER.index(fam) if fam in STAGE_ORDER else len(STAGE_ORDER)
+
+
+def _item(key: str):
+    return key.split(":", 1)[1] if ":" in key else None
+
+
+def _dependants(bad_key: str, keys):
+    """Steps that must be redone because bad_key was. A global step (no item) feeds every later step. A per-item
+    step (a narration line, a shot) feeds only the later global steps and the later steps for the same item."""
+    r, item = _rank(bad_key), _item(bad_key)
+    out = {bad_key}
+    for k in keys:
+        if _rank(k) < r:
+            continue
+        if _rank(k) == r:
+            # same family: only the same item, unless the bad one is global (then the whole family is stale)
+            if item is None or _item(k) == item:
+                out.add(k)
+            continue
+        if item is None or _item(k) is None or _item(k) == item:
+            out.add(k)
+    return out
+
+
+def verify_restored(manifest, bundle) -> dict:
+    """Hash and read back every recorded file. Drop the records of broken steps and of whatever depends on them.
+
+    Files are never deleted here: run_step sees the missing record and rebuilds the item atomically. The
+    manifest is saved atomically. Returns {"checked", "invalid": [keys], "dropped": [keys], "kept": n}.
+    """
+    bundle = Path(bundle)
+    checked, invalid = 0, []
+    for key, rec in list(manifest.steps.items()):
+        if not isinstance(rec, dict) or not rec.get("path"):
+            continue                       # no file recorded (e.g. a status-only record): nothing to verify
+        checked += 1
+        p = bundle / rec["path"]
+        ok = p.is_file() and _readable(p) and (not rec.get("file_sha256") or sha256_file(p) == rec["file_sha256"])
+        if not ok:
+            invalid.append(key)
+    dropped = set()
+    for bad in invalid:
+        dropped |= _dependants(bad, list(manifest.steps))
+    for key in dropped:
+        manifest.steps.pop(key, None)
+    if dropped:
+        manifest.save()
+    return {"checked": checked, "invalid": sorted(invalid), "dropped": sorted(dropped),
+            "kept": len(manifest.steps)}

@@ -250,13 +250,20 @@ def restore_previous_output(out: Path, settings: dict, log, roots=None):
         if os.environ.get("RESTORE_FROM") or RESTORE_FROM:
             roots.append(Path(os.environ.get("RESTORE_FROM") or RESTORE_FROM))
         roots.append(Path("/kaggle/input"))
-    src_out, _bundle = R.find_restore_source(roots, R.project_fields(settings), log=log)
+    fields = R.project_fields(settings)
+    src_out, _bundle = R.find_restore_source(roots, fields, log=log)
     if src_out is None:
         log("restore: no saved output for this project; starting fresh")
         return None
     stats = R.copy_without_overwrite(src_out, out, log=log)
     log(f"restore: from {src_out}: copied {stats['copied']}, kept newer {stats['kept_newer']}, "
         f"already same {stats['same']}, skipped {stats['skipped']}")
+    bundle, _temp, _rel = layout_for(out, fields["language"])
+    if (bundle / "project_manifest.json").exists():
+        rep = R.verify_restored(Manifest(bundle), bundle)
+        stats["verify"] = rep
+        log(f"verify: checked {rep['checked']}, invalid {len(rep['invalid'])}, dropped {len(rep['dropped'])} "
+            f"(redone on this run): " + (", ".join(rep["dropped"]) or "none"))
     return stats
 
 
