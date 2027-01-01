@@ -25,7 +25,7 @@ from . import qa, timing, xml_export
 from .errors import GateRequired, ValidationError
 from .resources import find_bin
 from .layout import layout_for  # noqa: F401
-from .graphics import load_font, render_label, render_title, require_raqm, shorten_to_fit  # noqa: F401
+from .graphics import draw_checked, load_font, render_label, render_title, require_raqm, shorten_to_fit  # noqa: F401
 from .aspect import frame_size
 from .state import Manifest, mark_status, run_step, save_json_atomic, sha256_of
 
@@ -656,8 +656,18 @@ def s04_shots(ctx: Ctx, script: dict, durations: dict):
 
 
 # ---------------------------------------------------------------- stage 5: keyframes
-def render_keyframe(shot, path, size=(W, H)):
-    """Keyframe drawn at the frame size itself, so nothing downstream has to stretch it."""
+KEYFRAME_VERSION = "keyframe-v2-language-font"   # bump when the stub keyframe changes
+
+
+def keyframe_text(shot):
+    """The words on a stub keyframe: the shot id and its idea (for silent shots, the chapter title)."""
+    return f"{shot['id']}  {shot['visual_idea'][:60]}"
+
+
+def render_keyframe(shot, path, size=(W, H), prof=None):
+    """Keyframe drawn at the frame size itself, so nothing downstream has to stretch it. The text uses the
+    language's own font (Devanagari or Nastaliq), so titles in Hindi or Urdu are drawn, not boxes."""
+    prof = prof or languages.profile("en")
     rng = np.random.default_rng(shot["seed"])
     base = rng.integers(20, 90, size=3).astype(np.float32)
     top = base + rng.integers(40, 90, size=3)
@@ -669,17 +679,18 @@ def render_keyframe(shot, path, size=(W, H)):
     im = Image.fromarray(np.clip(img, 0, 255).astype(np.uint8), "RGB")
     d = ImageDraw.Draw(im)
     scale = min(kw, kh) / 1080
-    font = ImageFont.truetype(FONT_R, max(16, round(32 * scale)))
-    text = shorten_to_fit(f"{shot['id']}  {shot['visual_idea'][:60]}", font, kw - 96)
-    d.text((48, 48), text, font=font, fill=(240, 230, 200))
+    font = load_font(prof, max(16, round(32 * scale)))
+    text = shorten_to_fit(keyframe_text(shot), font, kw - 96)
+    draw_checked(d, (48, 48), text, font, prof, (240, 230, 200), "la", (0, 0, kw, kh))
     im.save(path, format="PNG")
 
 
 def s05_keyframes(ctx: Ctx, shots, vb):
+    prof = languages.profile(ctx_language(ctx))
     for shot in shots:
         out = ctx.p("media", "keyframes", f"{shot['id']}.png")
-        run_step(ctx.manifest, f"s05_keyframe:{shot['id']}", [shot, vb, aspect_of(ctx)], out,
-                 lambda tmp, s=shot: render_keyframe(s, tmp, size_of(ctx)), qa.validate_png,
+        run_step(ctx.manifest, f"s05_keyframe:{shot['id']}", [shot, vb, aspect_of(ctx), prof.code, KEYFRAME_VERSION],
+                 out, lambda tmp, s=shot: render_keyframe(s, tmp, size_of(ctx), prof), qa.validate_png,
                  min_bytes=ctx.cfg["min_bytes"]["png"])
     ctx.flag("keyframes", STUB_NOTES["keyframes"])
 

@@ -1,0 +1,44 @@
+{
+  "claims": [
+    {
+      "id": "C01",
+      "claim": "A water pump moves water from a lower place to a higher one.",
+      "source": "DRY-RUN PLACEHOLDER (no source supplied for this topic)",
+      "location": "-",
+      "confidence": "placeholder",
+      "status": "ok"
+    },
+    {
+      "id": "C02",
+      "claim": "In a centrifugal pump a spinning impeller pushes water outward.",
+      "source": "DRY-RUN PLACEHOLDER (no source supplied for this topic)",
+      "location": "-",
+      "confidence": "placeholder",
+      "status": "ok"
+    },
+    {
+      "id": "C03",
+      "claim": "Water leaves the outlet under pressure.",
+      "source": "DRY-RUN PLACEHOLDER (no source supplied for this topic)",
+      "location": "-",
+      "confidence": "placeholder",
+      "status": "ok"
+    },
+    {
+      "id": "C04",
+      "claim": "An electric motor turns the shaft that carries the impeller.",
+      "source": "DRY-RUN PLACEHOLDER (no source supplied for this topic)",
+      "location": "-",
+      "confidence": "placeholder",
+      "status": "ok"
+    },
+    {
+      "id": "C05",
+      "claim": "A pump that has lost its water must be primed before it will lift again.",
+      "source": "DRY-RUN PLACEHOLDER (no source supplied for this topic)",
+      "location": "-",
+      "confidence": "placeholder",
+      "status": "ok"
+    }
+  ]
+}

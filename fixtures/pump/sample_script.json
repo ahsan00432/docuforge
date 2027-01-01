@@ -1,0 +1,117 @@
+{
+  "_note": "DRY-RUN FIXTURE for the topic 'How a water pump works'. Facts are PLACEHOLDERS: no sources were supplied. Replace with sourced claims before any real use.",
+  "title": "How a Water Pump Works",
+  "chapters": [
+    {
+      "id": "C1",
+      "title": "Lifting the Water"
+    },
+    {
+      "id": "C2",
+      "title": "Keeping It Going"
+    }
+  ],
+  "lines": [
+    {
+      "id": "L01",
+      "chapter": "C1",
+      "text": "A pump moves water up to a tank.",
+      "claim_ids": [
+        "C01"
+      ],
+      "mood": "plain",
+      "visual_idea": "water rising through a pipe",
+      "is_reconstruction": false,
+      "scene": {
+        "kind": "flow",
+        "idea": "Water moves from the well to the tank.",
+        "stages": [
+          "Well",
+          "Pump",
+          "Tank"
+        ]
+      }
+    },
+    {
+      "id": "L02",
+      "chapter": "C1",
+      "text": "A spinning impeller pushes it outward.",
+      "claim_ids": [
+        "C02"
+      ],
+      "mood": "plain",
+      "visual_idea": "inside the pump housing",
+      "is_reconstruction": false,
+      "scene": {
+        "kind": "cutaway",
+        "idea": "Inside the pump, the impeller pushes water outward.",
+        "outside": "Pump housing",
+        "inside": "Impeller",
+        "parts": [
+          "Inlet",
+          "Vane"
+        ]
+      }
+    },
+    {
+      "id": "L03",
+      "chapter": "C1",
+      "text": "The water leaves under pressure.",
+      "claim_ids": [
+        "C03"
+      ],
+      "mood": "plain",
+      "visual_idea": "water leaving a pipe",
+      "is_reconstruction": false
+    },
+    {
+      "id": "L04",
+      "chapter": "C2",
+      "text": "A motor turns the impeller shaft.",
+      "claim_ids": [
+        "C04"
+      ],
+      "mood": "plain",
+      "visual_idea": "motor and shaft",
+      "is_reconstruction": false,
+      "scene": {
+        "kind": "flow",
+        "idea": "The motor turns the impeller.",
+        "stages": [
+          "Motor",
+          "Shaft",
+          "Impeller"
+        ]
+      }
+    },
+    {
+      "id": "L05",
+      "chapter": "C2",
+      "text": "A pump must be primed to start.",
+      "claim_ids": [
+        "C05"
+      ],
+      "mood": "plain",
+      "visual_idea": "water returning to the pump",
+      "is_reconstruction": false,
+      "scene": {
+        "kind": "cycle",
+        "idea": "Water must return to the pump to start it.",
+        "stages": [
+          "Pump",
+          "Pipe",
+          "Tank"
+        ]
+      }
+    },
+    {
+      "id": "L06",
+      "chapter": "C2",
+      "text": "When it stops, the water falls back.",
+      "claim_ids": [],
+      "mood": "plain",
+      "visual_idea": "still water in a pipe",
+      "is_reconstruction": false
+    }
+  ]
+}
