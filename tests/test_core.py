@@ -1,5 +1,6 @@
 """Required tests from spec section 14: shot formula, WER allowance, hash invalidation,
 atomic write under kill, OOM ladder, XML frame math, missing-file detection, archive integrity."""
+import hashlib
 import json
 import os
 import subprocess
@@ -256,3 +257,40 @@ def test_archive_detects_tampering(tmp_path):
 def test_missing_media_flag_via_validators(tmp_path):
     assert qa.validate_png(tmp_path / "nope.png") is False
     assert qa.validate_video(tmp_path / "nope.mp4") is False
+
+
+# ---------- cross-session save: relative paths, file hashes, per-item atomic saves ----------
+def test_step_record_uses_relative_path_and_file_hash(tmp_path):
+    m = Manifest(tmp_path)
+    out = tmp_path / "docs" / "a.json"
+    run_step(m, "s01", ["in"], out, lambda t: t.write_text('{"v": 1}'), qa.validate_json, min_bytes=2)
+    rec = Manifest(tmp_path).steps["s01"]
+    assert rec["path"] == "docs/a.json" and not Path(rec["path"]).is_absolute()
+    assert rec["file_sha256"] == hashlib.sha256(out.read_bytes()).hexdigest()
+
+
+def test_a_corrupted_output_file_is_rebuilt_even_when_the_step_hash_matches(tmp_path):
+    m = Manifest(tmp_path)
+    out = tmp_path / "a.json"
+    calls = []
+    def produce(t):
+        calls.append(1)
+        t.write_text('{"v": 1}')
+    run_step(m, "k", ["same"], out, produce, qa.validate_json, min_bytes=2)
+    run_step(m, "k", ["same"], out, produce, qa.validate_json, min_bytes=2)
+    assert len(calls) == 1
+    out.write_text('{"v": 2}')   # valid JSON, but changed content
+    run_step(m, "k", ["same"], out, produce, qa.validate_json, min_bytes=2)
+    assert len(calls) == 2 and json.loads(out.read_text()) == {"v": 1}
+
+
+def test_candidate_record_is_atomic_relative_and_reloadable(tmp_path):
+    m = Manifest(tmp_path)
+    p = tmp_path / "media" / "video" / "candidates" / "S001_c1.mp4"
+    p.parent.mkdir(parents=True)
+    p.write_bytes(b"12345")
+    m.set_candidate("S001:c1", "inputs-hash", p, hashlib.sha256(b"12345").hexdigest(), 5)
+    assert m.data["candidates"]["S001:c1"]["path"] == "media/video/candidates/S001_c1.mp4"
+    assert not list(tmp_path.rglob("*.tmp"))
+    assert Manifest(tmp_path).candidate_valid("S001:c1", "inputs-hash")
+    assert not Manifest(tmp_path).candidate_valid("S001:c1", "other-hash")

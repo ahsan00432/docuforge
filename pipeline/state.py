@@ -19,6 +19,25 @@ def sha256_of(*parts) -> str:
     return h.hexdigest()
 
 
+def sha256_file(path) -> str:
+    """SHA-256 of a file's bytes (streamed, so large media does not hit memory limits)."""
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def relative_path(path, root) -> str:
+    """Always store paths relative to the bundle root, never absolute or escaping it."""
+    path = Path(path).resolve()
+    root = Path(root).resolve()
+    rel = path.relative_to(root).as_posix()
+    if rel.startswith("..") or Path(rel).is_absolute():
+        raise ValueError(f"path outside the bundle: {path}")
+    return rel
+
+
 def save_json_atomic(path, obj):
     """Write JSON to a sibling .tmp file, fsync, then os.replace (atomic on one filesystem)."""
     path = Path(path)
@@ -32,7 +51,7 @@ def save_json_atomic(path, obj):
 
 
 class Manifest:
-    """project_manifest.json: one record per step {hash, status, path}."""
+    """project_manifest.json: one record per step {hash, file_sha256, status, path}, plus per-candidate records."""
 
     def __init__(self, root):
         self.root = Path(root)
@@ -40,17 +59,40 @@ class Manifest:
         self.data = {"version": 1, "steps": {}}
         if self.path.exists():
             try:
-                self.data = json.loads(self.path.read_text(encoding="utf-8"))
-            except json.JSONDecodeError:
+                loaded = json.loads(self.path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict) and isinstance(loaded.get("steps"), dict):
+                    self.data = loaded
+            except (json.JSONDecodeError, UnicodeDecodeError):
                 # A corrupt manifest must never be trusted; start clean and let steps re-validate.
                 self.data = {"version": 1, "steps": {}}
+        self.data.setdefault("steps", {})
+        self.data.setdefault("candidates", {})
+        self.deadline = None          # monotonic deadline for safe stops (set by run.py)
 
     @property
     def steps(self):
         return self.data["steps"]
 
+    @property
+    def candidates(self):
+        return self.data.setdefault("candidates", {})
+
     def save(self):
         save_json_atomic(self.path, self.data)
+
+    def set_candidate(self, key, inputs_hash, path, sha256, size):
+        """Atomically record a finished video candidate so a later session does not re-render it."""
+        self.candidates[key] = {
+            "inputs": inputs_hash, "path": relative_path(path, self.root),
+            "file_sha256": sha256, "bytes": size, "status": "done",
+        }
+        self.save()
+
+    def candidate_valid(self, key, inputs_hash):
+        rec = self.candidates.get(key)
+        if isinstance(rec, dict) and rec.get("inputs") == inputs_hash and rec.get("status") == "done":
+            return rec
+        return None
 
 
 def run_step(m: Manifest, key, inputs, out_path, produce, validate, min_bytes=1, code_version=CODE_VERSION):
@@ -60,13 +102,21 @@ def run_step(m: Manifest, key, inputs, out_path, produce, validate, min_bytes=1,
     produce(tmp_path): writes the output to tmp_path (same directory, same extension).
     validate(path) -> bool: media/JSON validation of a candidate file.
     Because upstream hashes are part of `inputs`, changing an upstream step invalidates every dependant.
+    The manifest is saved atomically right after each finished step, with a relative path and file hash.
     """
+    check_deadline(m)
     out = Path(out_path)
     h = sha256_of(*inputs, code_version)
     rec = m.steps.get(key)
     if rec and rec.get("hash") == h and rec.get("status") in ("done", "needs_review") \
-            and out.exists() and validate(out):
-        return out, "skipped"
+            and out.exists() and out.stat().st_size >= min_bytes and validate(out):
+        saved_hash = rec.get("file_sha256")
+        if not saved_hash or saved_hash == sha256_file(out):
+            if not saved_hash:
+                rec["file_sha256"] = sha256_file(out)
+                rec["path"] = relative_path(out, m.root)
+                m.save()
+            return out, "skipped"
 
     out.parent.mkdir(parents=True, exist_ok=True)
     tmp_dir = out.parent / ".tmp"
@@ -83,9 +133,20 @@ def run_step(m: Manifest, key, inputs, out_path, produce, validate, min_bytes=1,
         raise ValidationError(f"{key}: output failed validation")
 
     os.replace(tmp, out)
-    m.steps[key] = {"hash": h, "status": "done", "path": str(out.relative_to(m.root))}
+    m.steps[key] = {"hash": h, "status": "done", "path": relative_path(out, m.root),
+                    "file_sha256": sha256_file(out)}
     m.save()
     return out, "done"
+
+
+def check_deadline(m: Manifest, margin_sec: float = 0.0) -> None:
+    """Raise TimeBudgetExceeded before starting a new item when the session deadline is near."""
+    import time
+    from .errors import TimeBudgetExceeded
+    deadline = getattr(m, "deadline", None)
+    if deadline is not None and time.monotonic() + margin_sec >= deadline:
+        raise TimeBudgetExceeded("session time budget reached; saving state before the limit")
+
 
 
 def mark_status(m: Manifest, key, status, note=""):

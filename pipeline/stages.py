@@ -751,8 +751,49 @@ def _gate_candidate(path, n):
             "reason": "" if motion > 1.0 else "frozen or near-frozen"}
 
 
-def _generate_candidates(ctx: Ctx, ffmpeg, shot, kf):
-    """Render candidates 1 and 2; if neither passes, try candidate 3; use the still only if all three fail."""
+def _finished_candidate_path(ctx: Ctx, sid, name, rec):
+    """Locate a candidate recorded in an earlier session by its saved hash, if the file is still valid."""
+    from .state import sha256_file
+    want, size = rec.get("file_sha256"), rec.get("bytes")
+    if not want:
+        return None
+    place_file = _placement_path(ctx, sid)
+    placed = None
+    if place_file.exists():
+        try:
+            placed = json.loads(place_file.read_text(encoding="utf-8")).get("placed")
+        except (json.JSONDecodeError, OSError):
+            placed = None
+    options = [ctx.p("media", "video", "candidates", f"{sid}_{name}.mp4"),
+               ctx.p("media", "video", "rejected", f"{sid}_{name}.mp4")]
+    if placed == name:
+        options.append(ctx.p("media", "video", "selected", f"{sid}.mp4"))
+    for p in options:
+        if p.exists() and (size is None or p.stat().st_size == size) and sha256_file(p) == want:
+            return p
+    return None
+
+
+def _candidate_on_disk(ctx: Ctx, sid, name, cache_key, path):
+    """Return True when a finished candidate for these inputs can be reused (restoring it to staging)."""
+    rec = ctx.manifest.candidate_valid(f"{sid}:{name}", cache_key) if cache_key else None
+    if not rec:
+        return False
+    found = _finished_candidate_path(ctx, sid, name, rec)
+    if found is None:
+        return False
+    if found != path:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(found, path)
+    return True
+
+
+def _generate_candidates(ctx: Ctx, ffmpeg, shot, kf, on_candidate=None, cache_key=None):
+    """Render candidates 1 and 2; if neither passes, try candidate 3; use the still only if all three fail.
+
+    Candidates already recorded in the manifest for the same inputs are reused, never re-rendered.
+    `on_candidate(cand)` is called right after each finished candidate so the manifest is saved atomically.
+    """
     sid, n = shot["id"], shot["gen_frames"]
     frame = size_of(ctx)                      # the aspect ratio decides the frame; keyframes match it
     stage = ctx.p("media", "video", "candidates")
@@ -762,23 +803,31 @@ def _generate_candidates(ctx: Ctx, ffmpeg, shot, kf):
     for k in range(1, maximum + 1):
         if k > default and any(c["pass"] for c in cands):
             break   # the extra candidates are only tried when the first ones all fail
-        path = stage / f"{sid}_c{k}.mp4"
-        render_candidate(ffmpeg, kf, path, n, k)
-        cand = dict(_gate_candidate(path, n), name=f"c{k}")
+        name = f"c{k}"
+        path = stage / f"{sid}_{name}.mp4"
+        if not _candidate_on_disk(ctx, sid, name, cache_key, path):
+            render_candidate(ffmpeg, kf, path, n, k)
+        cand = dict(_gate_candidate(path, n), name=name)
         if cand["pass"] and qa.video_size(path) != frame:
             cand["pass"] = False
             cand["reason"] = f"wrong frame size (want {frame[0]}x{frame[1]})"
         cands.append(cand)
+        if on_candidate:
+            on_candidate(cand)
     max_sharp = max([c["sharp"] for c in cands] + [0.0]) or 1.0
     for c in cands:
         c["score"] = _score(c, max_sharp) if c["pass"] else 0.0
     if not any(c["pass"] for c in cands):
         still = stage / f"{sid}_still.mp4"
-        render_still(ffmpeg, kf, still, n)
+        if not _candidate_on_disk(ctx, sid, "still", cache_key, still):
+            render_still(ffmpeg, kf, still, n)
         if not qa.validate_video(still, expect_frames=n, expect_size=frame):
             raise ValidationError(f"{sid}: even the still fallback failed")
-        cands.append({"name": "still", "path": still, "pass": True, "motion": 0.0, "sharp": 0.0, "score": 0.0,
-                      "reason": "fallback: no generated candidate passed"})
+        cand = {"name": "still", "path": still, "pass": True, "motion": 0.0, "sharp": 0.0, "score": 0.0,
+                "reason": "fallback: no generated candidate passed"}
+        cands.append(cand)
+        if on_candidate:
+            on_candidate(cand)
     return cands
 
 
@@ -868,15 +917,20 @@ def generation_inputs(ctx: Ctx, shot, kf_hash):
     return [kf_hash, shot["gen_frames"], shot["seed"], VIDEO_VERSION, aspect_of(ctx)]
 
 
-def engine_candidates(ctx: Ctx, ffmpeg, shot):
+def engine_candidates(ctx: Ctx, ffmpeg, shot, on_candidate=None, cache_key=None):
     """The one candidate of a scene shot: a code-drawn clip, named c1, with the same fields as an AI candidate."""
+    sid = shot["id"]
     stage = ctx.p("media", "video", "candidates")
     stage.mkdir(parents=True, exist_ok=True)
-    path = stage / f"{shot['id']}_c1.mp4"
-    engines.render_clip(shot["engine"], path, shot["gen_frames"], size_of(ctx), ctx_language(ctx),
-                        ffmpeg)
-    return [{"name": "c1", "path": path, "pass": True, "motion": qa.motion(path), "sharp": qa.sharpness(path),
-             "score": 1.0, "reason": "code-drawn scene (engines.py)", "note": ""}]
+    path = stage / f"{sid}_c1.mp4"
+    if not _candidate_on_disk(ctx, sid, "c1", cache_key, path):
+        engines.render_clip(shot["engine"], path, shot["gen_frames"], size_of(ctx), ctx_language(ctx),
+                            ffmpeg)
+    cand = {"name": "c1", "path": path, "pass": True, "motion": qa.motion(path), "sharp": qa.sharpness(path),
+            "score": 1.0, "reason": "code-drawn scene (engines.py)", "note": ""}
+    if on_candidate:
+        on_candidate(cand)
+    return [cand]
 
 
 def s06_video(ctx: Ctx, shots, kf_hashes):
@@ -890,12 +944,19 @@ def s06_video(ctx: Ctx, shots, kf_hashes):
         gen_out = _video_index_path(ctx, sid)
         gen_inputs = generation_inputs(ctx, shot, kf_hashes[sid])
 
-        def produce(tmp, shot=shot, kf=kf, sid=sid):
-            _clear_shot_outputs(ctx, sid)
+        cache_key = sha256_of(*gen_inputs)
+
+        def remember(cand, sid=sid, cache_key=cache_key):
+            from .state import sha256_file
+            ctx.manifest.set_candidate(f"{sid}:{cand['name']}", cache_key, cand["path"],
+                                       sha256_file(cand["path"]), cand["path"].stat().st_size)
+
+        def produce(tmp, shot=shot, kf=kf, sid=sid, cache_key=cache_key):
             if shot.get("engine"):
-                cands = engine_candidates(ctx, ffmpeg, shot)
+                cands = engine_candidates(ctx, ffmpeg, shot, on_candidate=remember, cache_key=cache_key)
             else:
-                cands = _generate_candidates(ctx, ffmpeg, shot, kf)
+                cands = _generate_candidates(ctx, ffmpeg, shot, kf, on_candidate=remember, cache_key=cache_key)
+            _clear_shot_outputs(ctx, sid)
             _stash_pool(ctx, sid, cands)
             save_json_atomic(tmp, {
                 "shot": sid, "seed": shot["seed"],

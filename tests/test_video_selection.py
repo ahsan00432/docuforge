@@ -135,3 +135,48 @@ def test_still_is_used_only_when_third_candidate_also_fails(ctx, monkeypatch):
     assert names == ["c1", "c2", "c3", "still"]
     assert idx["winner"] == "still"
     assert any("still fallback" in m for _, m in ctx.flags)
+
+
+def test_manifest_is_saved_atomically_after_each_video_candidate(ctx, monkeypatch):
+    """A kill during the second candidate must leave the first candidate recorded in the manifest."""
+    snapshots = []
+    real_set = ctx.manifest.set_candidate
+    def tracking_set(*a, **kw):
+        real_set(*a, **kw)
+        m = json.loads(ctx.p("project_manifest.json").read_text())
+        snapshots.append(dict(m.get("candidates", {})))
+    monkeypatch.setattr(ctx.manifest, "set_candidate", tracking_set)
+    real = S.render_candidate
+    def cut(ffmpeg, img, out, n, variant):
+        if variant == 2:
+            raise KeyboardInterrupt("simulated session cut")   # mid-item stop
+        real(ffmpeg, img, out, n, variant)
+    monkeypatch.setattr(S, "render_candidate", cut)
+    with pytest.raises(KeyboardInterrupt):
+        S.s06_video(ctx, [_shot()], {SID: "kf-digest"})
+    assert len(snapshots) == 1
+    assert snapshots[0][f"{SID}:c1"]["path"] == f"media/video/candidates/{SID}_c1.mp4"
+    assert len(snapshots[0][f"{SID}:c1"]["file_sha256"]) == 64
+    assert f"{SID}:c2" not in snapshots[-1]
+
+
+def test_finished_candidates_are_not_rendered_again_after_an_interruption(ctx, monkeypatch):
+    _run(ctx)
+    winner = json.loads(ctx.p("media", "video", "index", f"{SID}.placement.json").read_text())["placed"]
+    def candidate_bytes(name):
+        p = ctx.p("media", "video", "rejected", f"{SID}_{name}.mp4")
+        return p.read_bytes() if p.exists() else ctx.p("media", "video", "selected", f"{SID}.mp4").read_bytes()
+    before = {c["name"]: candidate_bytes(c["name"])
+              for c in json.loads(ctx.p("media", "video", "index", f"{SID}.json").read_text())["candidates"]}
+    assert winner in before
+    m = Manifest(ctx.bundle)                        # s06_gen record lost, candidate records kept
+    m.steps.pop(f"s06_gen:{SID}")
+    m.save()
+    ctx.manifest = m
+    rendered = []
+    real = S.render_candidate
+    monkeypatch.setattr(S, "render_candidate", lambda *a, **k: (rendered.append(a[2]), real(*a, **k))[1])
+    S.s06_video(ctx, [_shot()], {SID: "kf-digest"})
+    assert rendered == [], "candidates already recorded in the manifest must be reused, not rendered again"
+    for name, data in before.items():
+        assert candidate_bytes(name) == data
