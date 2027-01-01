@@ -63,7 +63,7 @@ def build_plan(chapters, lines, durations, fps=FPS, max_shot=MAX_SHOT_SEC, pad=P
     cursor = 0
     counter = 0
 
-    def add(kind, chapter, line_id, length, idea, recon, camera, shot_type):
+    def add(kind, chapter, line_id, length, idea, recon, camera, shot_type, engine=None):
         nonlocal cursor, counter
         counter += 1
         shot = {
@@ -73,6 +73,7 @@ def build_plan(chapters, lines, durations, fps=FPS, max_shot=MAX_SHOT_SEC, pad=P
             "media_in": handle_frames,   # the shot starts this many frames into its media (the head handle)
             "gen_frames": gen_frames(length, fps, handle), "is_reconstruction": recon,
             "seed": 1000 + counter * 10,
+            "engine": engine,   # a code-drawn scene (engines.py), or None for an AI-generated shot
         }
         shots.append(shot)
         cursor += length
@@ -82,10 +83,14 @@ def build_plan(chapters, lines, durations, fps=FPS, max_shot=MAX_SHOT_SEC, pad=P
             "wide establishing")
         for ln in [l for l in lines if l["chapter"] == ch["id"]]:
             line_starts[ln["id"]] = cursor
-            for i, length in enumerate(split_span(durations[ln["id"]], fps, max_shot, pad)):
+            spans = split_span(durations[ln["id"]], fps, max_shot, pad)
+            if ln.get("scene") and len(spans) > 1:
+                raise ValidationError(f"{ln['id']} has a scene but its narration needs {len(spans)} shots; "
+                                      f"a scene must fit one shot (max {max_shot}s)")
+            for i, length in enumerate(spans):
                 add("line", ch["id"], ln["id"], length, ln.get("visual_idea", ""),
                     bool(ln.get("is_reconstruction")),
-                    "slow pan" if i % 2 else "slow push-in", "medium")
+                    "slow pan" if i % 2 else "slow push-in", "medium", engine=ln.get("scene"))
         add("silent", ch["id"], None, silent_frames, f"{ch['title']}: detail insert", False, "still",
             "macro detail")
     return shots, line_starts

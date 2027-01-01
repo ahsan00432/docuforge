@@ -19,7 +19,7 @@ import soundfile as sf
 from PIL import Image, ImageDraw, ImageFont
 from scipy.ndimage import uniform_filter1d
 
-from . import languages
+from . import engines, languages
 from . import package as pkg
 from . import qa, timing, xml_export
 from .errors import GateRequired, ValidationError
@@ -387,6 +387,7 @@ def s02_script(ctx: Ctx, claims: dict):
                 ctx.flag("script", f"{ln['id']} narrates disputed claim {cid}; review the wording")
     if not any(ln["claim_ids"] for ln in script["lines"]):
         raise ValidationError("script has no factual lines")
+    check_scenes(ctx, script)
 
     if ctx.settings.get("prompt"):
         ctx.flag("script", "PROMPT is not yet used: the script is the built-in fixture in this build")
@@ -395,6 +396,17 @@ def s02_script(ctx: Ctx, claims: dict):
              ctx.p("docs", "script.json"),
              lambda tmp: save_json_atomic(tmp, script), qa.validate_json, min_bytes=2)
     return script
+
+
+def check_scenes(ctx: Ctx, script: dict):
+    """Every line's scene (if any) must be a valid engine spec. Checked before approval, so the reviewer sees it."""
+    for ln in script["lines"]:
+        if ln.get("scene") is None:
+            continue
+        try:
+            engines.validate_spec(ln["scene"])
+        except engines.EngineError as e:
+            raise ValidationError(f"{ln['id']} scene is not valid: {e}")
 
 
 def s02b_visual_bible(ctx: Ctx, script: dict):
@@ -797,6 +809,28 @@ def select_candidate(ctx: Ctx, sid, idx, want):
     return winner, reason
 
 
+ENGINE_VERSION = "engines-v1"   # bump when the scene renderer changes
+
+
+def generation_inputs(ctx: Ctx, shot, kf_hash):
+    """What a shot's generated clip depends on. An engine scene depends on its spec, not on a keyframe."""
+    if shot.get("engine"):
+        return [json.dumps(shot["engine"], sort_keys=True), shot["gen_frames"], aspect_of(ctx),
+                ctx_language(ctx), ENGINE_VERSION]
+    return [kf_hash, shot["gen_frames"], shot["seed"], VIDEO_VERSION, aspect_of(ctx)]
+
+
+def engine_candidates(ctx: Ctx, ffmpeg, shot):
+    """The one candidate of a scene shot: a code-drawn clip, named c1, with the same fields as an AI candidate."""
+    stage = ctx.p("media", "video", "candidates")
+    stage.mkdir(parents=True, exist_ok=True)
+    path = stage / f"{shot['id']}_c1.mp4"
+    engines.render_clip(shot["engine"], path, shot["gen_frames"], size_of(ctx), ctx_language(ctx),
+                        ffmpeg)
+    return [{"name": "c1", "path": path, "pass": True, "motion": qa.motion(path), "sharp": qa.sharpness(path),
+             "score": 1.0, "reason": "code-drawn scene (engines.py)", "note": ""}]
+
+
 def s06_video(ctx: Ctx, shots, kf_hashes):
     """Two steps per shot. Generation keys only on its real inputs, so an override never re-renders.
     Selection then moves files to match the override (or the automatic choice)."""
@@ -806,11 +840,14 @@ def s06_video(ctx: Ctx, shots, kf_hashes):
         sid = shot["id"]
         kf = ctx.p("media", "keyframes", f"{sid}.png")
         gen_out = _video_index_path(ctx, sid)
-        gen_inputs = [kf_hashes[sid], shot["gen_frames"], shot["seed"], VIDEO_VERSION, aspect_of(ctx)]
+        gen_inputs = generation_inputs(ctx, shot, kf_hashes[sid])
 
         def produce(tmp, shot=shot, kf=kf, sid=sid):
             _clear_shot_outputs(ctx, sid)
-            cands = _generate_candidates(ctx, ffmpeg, shot, kf)
+            if shot.get("engine"):
+                cands = engine_candidates(ctx, ffmpeg, shot)
+            else:
+                cands = _generate_candidates(ctx, ffmpeg, shot, kf)
             _stash_pool(ctx, sid, cands)
             save_json_atomic(tmp, {
                 "shot": sid, "seed": shot["seed"],
@@ -1044,6 +1081,8 @@ def build_sequence(bundle, shots, starts, script, durations, total, transitions=
     for s in shots:
         head = s.get("media_in", 0)   # the shot starts after its head handle
         idea = (s.get("visual_idea") or s.get("kind") or "").strip()[:60]
+        if s.get("engine"):
+            idea = f"engine {s['engine']['kind']} · {idea}"
         v1.append({"id": f"v1_{s['id']}", "name": f"V1 · {s['id']} · {idea}", "start": s["start"], "end": s["end"],
                    "in": head, "out": head + s["len_frames"], "media_frames": s["gen_frames"],
                    "path": p("media", "video", "selected", f"{s['id']}.mp4"), "file_id": f"file_{s['id']}"})
