@@ -25,6 +25,7 @@ ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 
 from pipeline import stages as S  # noqa: E402
+from pipeline.layout import layout_for  # noqa: E402
 from pipeline.errors import GateRequired  # noqa: E402
 from pipeline.resources import preflight  # noqa: E402
 from pipeline.state import Manifest, save_json_atomic  # noqa: E402
@@ -259,8 +260,7 @@ def main(argv=None) -> int:
     cfg["sources"] = settings["sources"]
     cfg["length_minutes"] = settings["length_minutes"]
     out = Path(args.out) if args.out else default_out()
-    bundle = out / "project_bundle"
-    temp = out / "temp"
+    bundle, temp, _releases = layout_for(out, cfg["language"] or "en")   # one bundle and archive set per language
 
     if args.command == "approve":
         return cmd_approve(args, cfg, bundle, temp)

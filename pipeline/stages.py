@@ -24,6 +24,7 @@ from . import package as pkg
 from . import qa, timing, xml_export
 from .errors import GateRequired, ValidationError
 from .resources import find_bin
+from .layout import layout_for  # noqa: F401
 from .graphics import load_font, render_label, render_title, require_raqm, shorten_to_fit  # noqa: F401
 from .state import Manifest, mark_status, run_step, save_json_atomic, sha256_of
 
@@ -796,6 +797,36 @@ def s06_video(ctx: Ctx, shots, kf_hashes):
 
 
 # ---------------------------------------------------------------- stage 7: graphics
+def readme_text(p: languages.Profile) -> str:
+    """README.txt for the bundle. The caption font section is per language."""
+    fonts = {
+        "en": "Any font installed on your machine. No special font is needed for English captions.",
+        "hi": ("Install Noto Sans Devanagari (OFL-1.1; file fonts/NotoSansDevanagari in the project) on this "
+               "computer before opening the project. Set the caption or Essential Graphics text style to "
+               "\"Noto Sans Devanagari\", and keep the text direction left to right."),
+        "ur": ("Install Noto Nastaliq Urdu (OFL-1.1; file fonts/NotoNastaliqUrdu in the project) before opening the "
+               "project. Set the caption or Essential Graphics text style to \"Noto Nastaliq Urdu\" and the "
+               "paragraph direction to right to left. Premiere's Nastaliq shaping is NOT VERIFIED here."),
+    }[p.code]
+    return f"""DOCUMENTARY PACKAGE ({p.name})
+
+1. Extract the whole archive (keep folder structure).
+2. Run fix_paths.py (needs Python):  python premiere/fix_paths.py "<full path to project_bundle>"
+   Or relink media in Premiere when it asks.
+3. In Premiere Pro 2024: File > Import > premiere/timeline.xml
+4. Import premiere/subtitles.srt and drag it to the timeline. Both files are UTF-8.
+5. Colour grade, check titles, then Save As (.prproj).
+
+Caption font settings
+- {fonts}
+- Premiere Pro rendering of this language is NOT VERIFIED until someone tests it on a real machine.
+{"- Urdu narration comes from recordings/ur/<line_id>.wav (NOT VERIFIED TTS); nothing is generated in its place." if p.code == "ur" else ""}
+{"- Text in this language is a PLACEHOLDER translation: a native speaker must review it before publishing." if p.placeholder else ""}
+
+Check docs/qa_report.md before publishing. Items marked as stubs are placeholders.
+"""
+
+
 def s07_graphics(ctx: Ctx, script: dict):
     p = languages.profile(ctx_language(ctx))
     require_raqm()                                   # fails before any picture is drawn
@@ -1034,20 +1065,11 @@ Candidate models (not run in this build):
 - faster-whisper / Whisper large-v3-turbo: MIT
 - piper-voice-ur-fasih (Urdu candidate): MIT, trained on a dataset whose terms need review
 """, encoding="utf-8")
-    (ctx.bundle / "README.txt").write_text("""DOCUMENTARY PACKAGE
-
-1. Extract the whole archive (keep folder structure).
-2. Run fix_paths.py (needs Python):  python premiere/fix_paths.py "<full path to project_bundle>"
-   Or relink media in Premiere when it asks.
-3. In Premiere Pro 2024: File > Import > premiere/timeline.xml
-4. Import premiere/subtitles.srt and drag it to the timeline.
-5. Colour grade, check titles, then Save As (.prproj).
-
-Check docs/qa_report.md before publishing. Items marked as stubs are placeholders.
-""", encoding="utf-8")
+    (ctx.bundle / "README.txt").write_text(readme_text(languages.profile(ctx_language(ctx))), encoding="utf-8")
     _contact_sheet(ctx)
     save_json_atomic(ctx.p("logs", "flags.json"), ctx.flags)
-    archive, report = pkg.make_archive(ctx.bundle, ctx.bundle.parent / "releases")
+    suffix = ctx.bundle.name[len("project_bundle"):]          # "" for en, "_hi" / "_ur" otherwise
+    archive, report = pkg.make_archive(ctx.bundle, ctx.bundle.parent / f"releases{suffix}")
     return archive, report
 
 

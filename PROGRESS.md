@@ -1,63 +1,50 @@
 # PROGRESS
 
-This file is maintained by hand. Runs write their status to `<out>/project_bundle/logs/PROGRESS.md`, not here.
+This file is maintained by hand. Runs write their status to `<out>/project_bundle*/logs/`, not here.
 
-Last updated: 2026-12-31 (local, Asia/Karachi), after commit `b006be8`.
+Last updated: 2026-12-31 (local, Asia/Karachi), after the section 5 commit `03448a1` and the section 6 work on top of it.
 
 ## Status
 
-- Dry run (CPU, stub models): works. Fresh run exits 0 in about 3.5 minutes. A second run with no changes exits 0 in about 15 seconds and creates no new archive.
-- Full test suite: 133 passed at `b006be8` (about 5 minutes).
-- Remote `origin/main` is at `7421788`. Commits after that are local and not pushed.
+- Multilingual work (English, Hindi, Urdu) is in progress. Sections 1 to 6 are committed or ready to commit; sections 7 to 9 are open (see Next).
+- Dry run exits 0 in `en`, `hi` and `ur` on the final code (each into its own folder, about 3 minutes each).
+- Full test suite: 208 passed on the final code (about 4 minutes).
+- `origin/main` is at `af3b1e8` (pushed bug-fix pass). All commits below are local and NOT pushed.
 
-## Done
+## Done (multilingual, local commits in order)
 
-Bug-fix pass (earlier commits):
-- Bug 1 `6ff25a3`: fix_paths.py keeps Windows and POSIX media paths working after moves.
-- Bug 2 `ffbef60`: best_take: a passing take always beats a failing one.
-- Bug 3 `4025622`: preview, sound mix and export are keyed on the content they read.
-- Bug 4 `554df59`: approvals cover the exact content reviewed.
-- Bug 5 `c8a0417`: each video candidate is in exactly one place after an override.
-- Bug 6 `7d4fb7b`: overrides reselect; they never regenerate candidates.
-- Bug 7 `5a7dbde`: a third candidate is tried before the still fallback.
-- Bug 9 `c7dabbf`: chapter titles are transparent PNGs.
-- Bug 10 `7421788`: export and package work on existing bundles.
-- Not mapped to a bug number: `5893018` (clips rendered at 1920x1080 and QA note corrected).
-- Bug 8: not described yet (see Unverified).
-- `c6d87d3`: runs no longer modify the tracked PROGRESS.md.
-
-Current 9-item fix pass:
-- Item 6: pinned `requirements.txt` (`0cff8a1`).
-- Item 2: config.yaml values used for shots and candidates; unused keys removed (`56c4f86`).
-- Item 5: subtitles wrapped to 2 lines of at most 42 characters (`2b06f47`).
-- Item 1: XML audio stems match the preview mix level (`2b119c1`).
-- Item 3: one duration for the shared AI-reconstruction label file (`bd14655`).
-- Item 8: a new archive only when contents change; newest two kept (`229122a`).
-- Item 4: cross dissolves, dip to black, fades, with handles checked (`b006be8`). Preview built in small ffmpeg runs; the single-run version was killed on this 2 GB machine.
-- Item 7: runs and tests do not modify the tracked PROGRESS.md (`c6d87d3`, tests in `tests/test_progress_file.py` and `tests/test_commands.py`).
-- Item 9: README.md rewritten to match what runs (this commit).
-
-Second-run stability (in `b006be8`):
-- narration.json keeps take records on a cache hit.
-- docs/overrides.json is created before the first gate.
-- A matching dry-run approval logs the same gate message.
+- Section 1 `8748f9a`: PROMPT / LANGUAGE / SOURCES / LENGTH_MINUTES block in run.py; precedence command line > block > config.yaml; settings printed, recorded in the manifest, and in step hashes. PROMPT is not used by the script stub and a warning says so.
+- Section 2 `31833bf`: one language-profile module, `pipeline/languages.py` (TTS plan, ASR code, fonts, direction, number reading, punctuation, subtitle limits, labels). Hindi and Urdu fixtures are machine-drafted PLACEHOLDERS pending native-speaker review.
+- Section 3 `2c37808`: `pipeline/textnorm.py` (tokens per language, NFD, Urdu letter variants and harakat, sentence marks, digit folding, visible length). Subtitle wrapping counts visible characters.
+- Section 4 `fd9ad7d`: pinned Noto Sans Devanagari and Noto Nastaliq Urdu with OFL licences (`fonts/`, `fonts/FONTS.json`). Raqm required. Missing font is an error, never a DejaVu fallback. Titles and labels are clipping- and glyph-checked.
+- Section 5 `03448a1`: voice source per language. Urdu from `recordings/ur/<line_id>.wav` only. No silent fallback. Stub recognizer fixed to read each line in its own language.
+- Section 6 (this commit): per-language output folders (`project_bundle_hi`, `temp_hi`, `releases_hi`; English keeps the original names). Per-language README with caption font settings. SRT and XML are UTF-8.
 
 ## Failing
 
-- None in the test suite.
+- None in the test suite (208 passed).
+
+## Verified by running
+
+- `python3 -m pytest -q`: 208 passed (`/home/user/work/s6_full_tests.log`).
+- Dry runs: en, hi, ur all exit 0.
+- en → ur → en: the second English run took 24 s and reused all English steps; the English archive was reported `unchanged`; the Urdu bundle and archives are separate (`/home/user/work/cache_out`).
+- Title cards rendered and looked at for en, hi and ur (`/home/user/work/preview/titles_sheet.png`).
 
 ## Unverified
 
-- Premiere Pro 2024 import of `premiere/timeline.xml`. Needs a manual test.
-- Hindi and Urdu: not implemented. Urdu TTS is not verified.
-- GPU models (TTS, keyframes, video, upscaling): not run here. Need Kaggle T4.
+- Premiere Pro rendering of Hindi and Urdu captions and titles (font setup, Nastaliq shaping). Needs a manual test.
+- Premiere 2024 import of `premiere/timeline.xml` (from the bug-fix pass).
+- Urdu TTS: NOT VERIFIED. Urdu audio only from your recordings.
+- Kokoro (en) and Chatterbox (hi) are not installed or run. Dry-run audio is a labelled silent stub.
+- Hindi and Urdu fixtures are placeholders. A native speaker must review them.
+- GPU models (keyframes, video, upscaling): not run here. Need Kaggle T4.
 - Real source ingestion: not implemented. Dry run uses fixtures only.
-- Bug 8: no description was given. Ask the user whether it is in the 9-item list.
-- Skip evidence for the second run is timing-based and the unchanged archive; there is no per-step skip log.
+- Bug 8: no description was given.
 
 ## Next
 
-1. Ask the user to test the Premiere import.
-2. Ask the user to describe bug 8.
-3. Decide whether to push the local commits (`origin/main` is at `7421788`). Not pushed without the user's request.
-4. Milestones on Kaggle: keyframes, TTS, video candidates, with the same gates.
+1. Section 7: the en → ur → en check is verified by hand (above) but is not an automated test. The tests are written and passing; not all were seen failing first (see report).
+2. Section 8: commit-per-section is kept; nothing pushed. Confirm that the placeholder markers stay in the fixtures and the README.
+3. Section 9: final report to the user. The user decides whether to push the local commits (`origin/main` is at `af3b1e8`).
+4. Ask the user to test Premiere import of Hindi and Urdu, and to review the placeholder translations.

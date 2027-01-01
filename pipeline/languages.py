@@ -110,6 +110,11 @@ class Profile:
     read_number: Callable[[str], str]
     letter_variants: dict        # letter forms mapped to one form before comparison (Urdu: Arabic -> Urdu forms)
 
+    @property
+    def folder_suffix(self) -> str:
+        """Added to bundle, temp and release folder names so languages never share them (English: none)."""
+        return "" if self.code == "en" else f"_{self.code}"
+
 
 PROFILES = {
     "en": Profile(
