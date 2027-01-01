@@ -1,6 +1,8 @@
 """tools/kaggle_run.py: settings check, requirement filter, run.py command, secrets never printed."""
 import importlib.util
 import io
+import json
+import os
 import re
 import sys
 from contextlib import redirect_stdout
@@ -68,3 +70,103 @@ def test_the_script_never_puts_a_token_in_a_url_or_file():
     src = (ROOT / "tools" / "kaggle_run.py").read_text()
     assert "@github.com" not in src and "x-access-token" not in src
     assert not re.search(r"github_pat_|hf_[A-Za-z0-9]{20,}", src)
+
+
+# ---------- cross-session .venv reuse ----------
+def _fake_repo(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "requirements.txt").write_text("numpy==2.3.5\nPyYAML==6.0.4\n", encoding="utf-8")
+    return repo
+
+
+def _valid_venv(tmp_path, repo):
+    """A venv whose python is the running interpreter (no pip install needed for the test)."""
+    venv = tmp_path / "temp" / ".venv"
+    (venv / "bin").mkdir(parents=True)
+    py = venv / "bin" / "python"
+    py.write_text(f"#!/bin/sh\nexec {sys.executable} \"$@\"\n", encoding="utf-8")
+    py.chmod(0o755)
+    K.write_env_state(venv, repo, str(py))
+    return venv
+
+
+def test_venv_fingerprint_tracks_requirements_and_python_version(tmp_path):
+    repo = _fake_repo(tmp_path)
+    a = K.env_fingerprint(repo, "3.11.2")
+    b = K.env_fingerprint(repo, "3.12.0")
+    (repo / "requirements.txt").write_text("numpy==2.4.0\nPyYAML==6.0.4\n", encoding="utf-8")
+    c = K.env_fingerprint(repo, "3.11.2")
+    assert len({a, b, c}) == 3
+
+
+def test_venv_is_reused_only_when_python_imports_and_state_match(tmp_path, monkeypatch):
+    monkeypatch.setattr(K, "KEY_IMPORTS", ("numpy", "PIL", "yaml"))
+    repo = _fake_repo(tmp_path)
+    venv = _valid_venv(tmp_path, repo)
+    ok, reason = K.venv_usable(venv, repo)
+    assert ok, reason
+    assert "imports" in reason or "verified" in reason
+
+    # Changed requirements.txt invalidates the saved hash.
+    (repo / "requirements.txt").write_text("numpy==2.4.0\n", encoding="utf-8")
+    ok, reason = K.venv_usable(venv, repo)
+    assert not ok and ("requirements" in reason or "changed" in reason)
+
+    (repo / "requirements.txt").write_text("numpy==2.3.5\nPyYAML==6.0.4\n", encoding="utf-8")
+    monkeypatch.setattr(K, "imports_work", lambda *a, **kw: False)
+    ok, reason = K.venv_usable(venv, repo)
+    assert not ok and "import" in reason
+
+
+def test_venv_is_rejected_when_python_does_not_run_or_state_is_corrupt(tmp_path):
+    repo = _fake_repo(tmp_path)
+    venv = _valid_venv(tmp_path, repo)
+    state = venv / K.ENV_STATE_NAME
+    state.write_text("{not json", encoding="utf-8")
+    ok, reason = K.venv_usable(venv, repo)
+    assert not ok and "state" in reason
+
+    K.write_env_state(venv, repo, str(venv / "bin" / "python"))
+    (venv / "bin" / "python").unlink()
+    (venv / "bin" / "python").write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    ok, reason = K.venv_usable(venv, repo)
+    assert not ok and ("version" in reason or "run" in reason)
+
+
+def test_prepare_venv_skips_pip_install_on_reuse_and_rebuilds_on_failure(tmp_path, monkeypatch):
+    repo = _fake_repo(tmp_path)
+    venv = _valid_venv(tmp_path, repo)
+    calls = []
+    monkeypatch.setattr(K, "KEY_IMPORTS", ("numpy", "PIL", "yaml"))
+    monkeypatch.setattr(K, "install_requirements", lambda *a, **kw: calls.append("install"))
+    monkeypatch.setattr(K, "make_venv", lambda *a: calls.append("make"))
+    monkeypatch.setattr(K, "rebuild_venv", lambda *a: calls.append("rebuild"))
+
+    py, status, reason = K.prepare_venv(repo, venv, log=lambda m: calls.append("log:" + m))
+    assert status == "reused"
+    assert calls == ["log:" + reason] or all(c.startswith("log:") for c in calls)
+    assert "install" not in calls and "make" not in calls and "rebuild" not in calls
+    assert K.python_version(py) == K.python_version(sys.executable)
+
+    (repo / "requirements.txt").write_text("numpy==9.9.9\n", encoding="utf-8")
+    calls.clear()
+    py, status, reason = K.prepare_venv(repo, venv, log=lambda m: calls.append("log:" + m))
+    assert status == "rebuilt"
+    assert calls.index("rebuild") < calls.index("make") < calls.index("install")
+    assert (venv / K.ENV_STATE_NAME).exists()
+    assert json.loads((venv / K.ENV_STATE_NAME).read_text())["fingerprint"] == K.env_fingerprint(repo, K.python_version(py))
+
+
+def test_rebuilding_venv_never_touches_the_output_folder(tmp_path, monkeypatch):
+    out = tmp_path / "working" / "out"
+    out.mkdir(parents=True)
+    (out / "project_manifest.json").write_text('{"steps": {}}', encoding="utf-8")
+    temp = tmp_path / "temp"
+    venv = temp / ".venv"
+    venv.mkdir(parents=True)
+    (venv / "broken").write_text("x", encoding="utf-8")
+    monkeypatch.setattr(K, "KAGGLE_TEMP", temp)
+    K.rebuild_venv(venv)
+    assert not venv.exists()
+    assert (out / "project_manifest.json").read_text() == '{"steps": {}}'

@@ -14,7 +14,10 @@ REPO_URL = "https://github.com/ahsan00432/docuforge.git"
 BRANCH = "main"
 # -----------------------------------------------------
 
+import hashlib
+import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -27,6 +30,8 @@ VALID_RES = ("360p", "480p")
 VALID_LANG = ("en", "hi", "ur")
 VALID_ASPECT = ("16:9", "9:16", "1:1")
 SECRET_NAMES = ("HF_TOKEN",)
+ENV_STATE_NAME = ".docuforge_env.json"
+KEY_IMPORTS = ("numpy", "PIL", "scipy", "soundfile", "cv2", "yaml", "psutil", "pytest", "static_ffmpeg")
 
 
 def log(msg: str) -> None:
@@ -94,6 +99,104 @@ def venv_python(venv: Path) -> str:
     return str(venv / "bin" / "python")
 
 
+def env_fingerprint(repo: Path, py_version: str) -> str:
+    """Hash of the pinned requirements and the Python version; stored in the venv after a good install."""
+    req = (Path(repo) / "requirements.txt").read_bytes()
+    return hashlib.sha256(py_version.encode("utf-8") + b"\0" + req).hexdigest()
+
+
+def python_version(py: str) -> str | None:
+    try:
+        out = subprocess.run([py, "-c", "import sys; print(sys.version.split()[0])"],
+                             capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    version = out.stdout.strip()
+    return version if out.returncode == 0 and version else None
+
+
+def imports_work(py: str, names=None) -> bool:
+    """One short interpreter call to check that the venv's key packages actually import."""
+    names = KEY_IMPORTS if names is None else names
+    code = "import " + ", ".join(names)
+    try:
+        out = subprocess.run([py, "-c", code], capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return out.returncode == 0
+
+
+def write_env_state(venv: Path, repo: Path, py: str) -> dict:
+    version = python_version(py)
+    state = {"fingerprint": env_fingerprint(repo, version), "python_version": version,
+             "imports": list(KEY_IMPORTS)}
+    venv = Path(venv)
+    venv.mkdir(parents=True, exist_ok=True)
+    tmp = venv / (ENV_STATE_NAME + ".tmp")
+    tmp.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp, venv / ENV_STATE_NAME)
+    return state
+
+
+def venv_usable(venv: Path, repo: Path, base_version: str = None, imports=None):
+    """(usable, reason): python runs, key imports work, saved requirements+Python hash matches."""
+    imports = KEY_IMPORTS if imports is None else imports
+    venv = Path(venv)
+    py = venv_python(venv)
+    if not Path(py).exists():
+        return False, "venv python is missing"
+    version = python_version(py)
+    if not version:
+        return False, "venv python does not run"
+    expected = base_version or sys.version.split()[0]
+    if version != expected:
+        return False, f"python version {version} != {expected}"
+    state_file = venv / ENV_STATE_NAME
+    if not state_file.exists():
+        return False, "no saved environment state"
+    try:
+        state = json.loads(state_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return False, "corrupt environment state"
+    if state.get("fingerprint") != env_fingerprint(repo, expected):
+        return False, "saved requirements.txt + Python hash does not match"
+    if not imports_work(py, imports):
+        return False, "key imports fail"
+    return True, f"python {version}, requirements hash and {len(imports)} key imports verified"
+
+
+def rebuild_venv(venv: Path) -> None:
+    """Clear a broken venv under KAGGLE_TEMP only. Never touches the output folder."""
+    venv = Path(venv).resolve()
+    temp = Path(KAGGLE_TEMP).resolve()
+    if temp not in venv.parents or venv == temp:
+        raise ValueError(f"refusing to clear {venv}: not inside {temp}")
+    if venv.exists():
+        shutil.rmtree(venv)
+
+
+def prepare_venv(repo: Path, venv: Path, log=log):
+    """Reuse a verified .venv and skip pip install; otherwise rebuild it from scratch.
+
+    Returns (venv_python, "reused" | "rebuilt", reason).
+    """
+    ok, reason = venv_usable(venv, repo)
+    if ok:
+        log("reused .venv (" + reason + "); skipping pip install")
+        return venv_python(venv), "reused", reason
+    log("rebuilding .venv (" + reason + ")")
+    rebuild_venv(venv)
+    make_venv(venv)
+    py = venv_python(venv)
+    report = torch_report(py)
+    log(f"torch: {report}")
+    reuse = bool(report.get("cuda")) and "error" not in report
+    install_requirements(py, repo, reuse_torch=reuse)
+    write_env_state(venv, repo, py)
+    log("rebuilt .venv and installed requirements")
+    return py, "rebuilt", reason
+
+
 def torch_report(py: str) -> dict:
     code = ("import json\n"
             "try:\n"
@@ -157,12 +260,8 @@ def main() -> int:
     log("secrets found: " + (", ".join(found) if found else "none") + " (values not shown)")
     commit = ensure_repo(REPO_URL, BRANCH, REPO_DIR)
     log(f"repo at {commit}")
-    make_venv(VENV_DIR)
-    py = venv_python(VENV_DIR)
+    py, _status, _reason = prepare_venv(REPO_DIR, VENV_DIR, log=log)
     report = torch_report(py)
-    log(f"torch: {report}")
-    reuse = bool(report.get("cuda")) and "error" not in report
-    install_requirements(py, REPO_DIR, reuse_torch=reuse)
     if not report.get("cuda"):
         log("no CUDA GPU visible to torch: this run cannot use the GPU models")
     else:
