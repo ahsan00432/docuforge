@@ -9,7 +9,7 @@ at the requested size and the layout follows the aspect (a row for wide frames, 
 import math
 import subprocess
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageChops, ImageDraw
 
 from . import qa
 from .errors import ValidationError
@@ -211,7 +211,8 @@ def _size_for(w, h):
     return max(18, round(min(w, h) * 0.05))
 
 
-def _draw_flow(d, spec, t, w, h, p):
+def _draw_flow(im, spec, t, w, h, p):
+    d = ImageDraw.Draw(im)
     stages = spec["stages"]
     boxes, horizontal = _row_boxes(len(stages), w, h)
     size = _size_for(w, h)
@@ -257,7 +258,8 @@ def _cycle_layout(n, w, h):
     return centres, box_w, box_h, rx, ry
 
 
-def _draw_cycle(d, spec, t, w, h, p):
+def _draw_cycle(im, spec, t, w, h, p):
+    d = ImageDraw.Draw(im)
     stages = spec["stages"]
     n = len(stages)
     cx, cy = w / 2, h / 2
@@ -285,35 +287,110 @@ def _panels(w, h):
     return (m, m, w - m, half - m / 2), (m, half + m / 2, w - m, h - m)
 
 
-def _draw_cutaway(d, spec, t, w, h, p):
-    size = _size_for(w, h)
+HATCH = (200, 180, 120)
+IMPELLER = (70, 80, 100)
+
+
+def _nearest_point(box, pt):
+    """The point of a box closest to pt: where a leader line leaves its label."""
+    return (min(max(pt[0], box[0]), box[2]), min(max(pt[1], box[1]), box[3]))
+
+
+def _cutaway_layout(w, h):
+    """Geometry of the cutaway, in frame pixels. The casing is drawn at one scale in both panels (no stretching);
+    its radius R is set by the smaller side of the inside panel, and every label sits outside the casing."""
     first, second = _panels(w, h)
-    wipe = _ease(t, 0.0, 0.5)
-    # The outside view fades out along a wipe, and the inside view is revealed behind it.
+    size = _size_for(w, h)
+    bh = size * 1.7
+    x0, y0, x1, y1 = second
+    pw, ph = x1 - x0, y1 - y0
+    R = min(pw, ph) * 0.2
+    cx, cy = x0 + pw / 2, y0 + ph * 0.5
+    title_box = (x0 + pw * 0.2, y1 - bh - ph * 0.03, x1 - pw * 0.2, y1 - ph * 0.03)
+    inlet_box = (x0 + pw * 0.05, cy - 1.7 * R - bh, x0 + pw * 0.05 + pw * 0.36, cy - 1.7 * R)
+    vane_box = (x1 - pw * 0.41, cy + 1.25 * R, x1 - pw * 0.05, cy + 1.25 * R + bh)
+    pipe = (x0 + pw * 0.04, cy - 0.2 * R, cx - R * 0.95, cy + 0.2 * R)
+    inlet_anchor = (x0 + pw * 0.12, cy - 0.08 * R)
+    fx0, fy0, fx1, fy1 = first
+    fw, fh = fx1 - fx0, fy1 - fy0
+    outside_box = (fx0 + fw * 0.05, fy1 - bh - fh * 0.03, fx1 - fw * 0.05, fy1 - fh * 0.03)
+    return {
+        "first": first, "second": second, "centre": (cx, cy), "R": R,
+        "outside_centre": (fx0 + fw / 2, fy0 + fh * 0.42), "outside_box": outside_box,
+        "title_box": title_box, "pipe": pipe,
+        "inlet": {"label_box": inlet_box, "anchor": inlet_anchor},
+        "vane": {"label_box": vane_box},
+    }
+
+
+def _vane_anchor(lay, t):
+    """Where the vane leader ends: on the first vane, which turns one and a half times through the clip."""
+    cx, cy = lay["centre"]
+    th = -math.pi / 2 + 3 * math.pi * t
+    r = lay["R"] * 0.55
+    return (cx + r * math.cos(th), cy + r * math.sin(th))
+
+
+def _hatch_ring(im, cx, cy, r_out, r_in, color):
+    """Diagonal hatching inside the annulus r_in..r_out: the cut wall of the casing."""
+    layer = Image.new("RGBA", im.size, (0, 0, 0, 0))
+    ld = ImageDraw.Draw(layer)
+    step = max(8, round(r_out / 9))
+    for k in range(-2 * int(r_out), 2 * int(r_out), step):
+        ld.line((cx - r_out + k, cy + r_out, cx - r_out + k + 2 * r_out, cy - r_out), fill=color + (255,), width=3)
+    mask = Image.new("L", im.size, 0)
+    md = ImageDraw.Draw(mask)
+    md.ellipse((cx - r_out, cy - r_out, cx + r_out, cy + r_out), fill=255)
+    md.ellipse((cx - r_in, cy - r_in, cx + r_in, cy + r_in), fill=0)
+    im.paste(layer.convert("RGB"), (0, 0), ImageChops.multiply(layer.getchannel("A"), mask))
+
+
+def _draw_cutaway(im, spec, t, w, h, p):
+    d = ImageDraw.Draw(im)
+    size = _size_for(w, h)
+    lay = _cutaway_layout(w, h)
+    R = lay["R"]
+    first, second = lay["first"], lay["second"]
+    # Outside view: the whole casing with its pipes, no cut.
     d.rounded_rectangle(first, radius=18, fill=BOX)
+    ox, oy = lay["outside_centre"]
+    d.rectangle((ox - R * 1.05, oy - R * 1.6, ox + R * 1.05, oy - R * 0.9), fill=(50, 60, 78))   # outlet pipe
+    d.rectangle((ox - R * 1.6, oy - 0.2 * R, ox - R * 0.9, oy + 0.2 * R), fill=(50, 60, 78))      # inlet pipe
+    d.ellipse((ox - R, oy - R, ox + R, oy + R), fill=(50, 60, 78), outline=ACCENT, width=6)
+    _text(d, p, ((lay["outside_box"][0] + lay["outside_box"][2]) / 2, (lay["outside_box"][1] + lay["outside_box"][3]) / 2),
+          spec["outside"], lay["outside_box"], size)
+    # Inside view: the same casing cut through, with the impeller turning in it.
     d.rounded_rectangle(second, radius=18, fill=(28, 34, 46), outline=ACCENT, width=4)
-    if wipe < 1:
-        mid_x = (first[0] + first[2]) / 2
-        mid_y = (first[1] + first[3]) / 2
-        if w >= h:
-            d.rectangle((first[0], first[1], first[0] + (first[2] - first[0]) * (1 - wipe), first[3]), fill=BOX)
-        else:
-            d.rectangle((first[0], first[1], first[2], first[1] + (first[3] - first[1]) * (1 - wipe)), fill=BOX)
-    _text(d, p, ((first[0] + first[2]) / 2, (first[1] + first[3]) / 2), spec["outside"], first, size)
-    inner = second
-    _text(d, p, ((inner[0] + inner[2]) / 2, inner[1] + (inner[3] - inner[1]) * 0.18), spec["inside"], inner, size,
-          fill=ACCENT)
+    cx, cy = lay["centre"]
+    d.rectangle(lay["pipe"], fill=(50, 60, 78), outline=ACCENT, width=3)
+    d.ellipse((cx - R, cy - R, cx + R, cy + R), fill=(20, 24, 32))
+    _hatch_ring(im, cx, cy, R, R * 0.86, HATCH)
+    d.ellipse((cx - R, cy - R, cx + R, cy + R), outline=ACCENT, width=6)
+    ri = R * 0.7
+    d.ellipse((cx - ri, cy - ri, cx + ri, cy + ri), fill=IMPELLER)
+    th0 = 3 * math.pi * t
+    for k in range(4):
+        a_ = th0 + k * math.pi / 2
+        d.line((cx, cy, cx + ri * math.cos(a_), cy + ri * math.sin(a_)), fill=ACCENT, width=10)
+    _text(d, p, ((lay["title_box"][0] + lay["title_box"][2]) / 2, (lay["title_box"][1] + lay["title_box"][3]) / 2),
+          spec["inside"], lay["title_box"], size, fill=ACCENT)
     parts = spec.get("parts") or []
-    for k, label in enumerate(parts):
-        reveal = _ease(t, 0.4 + 0.15 * k, 0.55 + 0.15 * k)
+    names = {"inlet": 0, "vane": 1}
+    for name, label in zip(("inlet", "vane"), parts[:2]):
+        reveal = _ease(t, 0.35 if name == "inlet" else 0.5, 0.6 if name == "inlet" else 0.75)
         if reveal <= 0:
             continue
-        y = inner[1] + (inner[3] - inner[1]) * (0.45 + 0.2 * k)
-        box = (inner[0] + 20, y - size, inner[2] - 20, y + size)
-        _text(d, p, ((inner[0] + inner[2]) / 2, y), label, box, size)
+        box = lay[name]["label_box"]
+        anchor = lay["inlet"]["anchor"] if name == "inlet" else _vane_anchor(lay, t)
+        start = _nearest_point(box, anchor)
+        end = (start[0] + (anchor[0] - start[0]) * reveal, start[1] + (anchor[1] - start[1]) * reveal)
+        d.line((start[0], start[1], end[0], end[1]), fill=ACCENT, width=4)
+        d.ellipse((anchor[0] - 7, anchor[1] - 7, anchor[0] + 7, anchor[1] + 7), fill=ACCENT)
+        _text(d, p, ((box[0] + box[2]) / 2, (box[1] + box[3]) / 2), label, box, size)
 
 
-def _draw_compare(d, spec, t, w, h, p):
+def _draw_compare(im, spec, t, w, h, p):
+    d = ImageDraw.Draw(im)
     size = _size_for(w, h)
     first, second = _panels(w, h)
     for box, label, lit in ((first, spec["left"], 0), (second, spec["right"], 1)):
@@ -341,8 +418,7 @@ def render_frame(spec, index, n_frames, size, prof):
     w, h = size
     t = 0.0 if n_frames <= 1 else index / (n_frames - 1)
     im = Image.new("RGB", (w, h), BG)
-    d = ImageDraw.Draw(im)
-    _DRAW[spec["kind"]](d, spec, t, w, h, prof)
+    _DRAW[spec["kind"]](im, spec, t, w, h, prof)
     return im
 
 
