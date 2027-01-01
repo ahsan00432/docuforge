@@ -8,7 +8,7 @@ Last updated: 2026-12-31 (local, Asia/Karachi), after the section 5 commit `0344
 
 - Multilingual work (English, Hindi, Urdu) is in progress. Sections 1 to 6 are committed or ready to commit; sections 7 to 9 are open (see Next).
 - Dry run exits 0 in `en`, `hi` and `ur` on the final code (each into its own folder, about 3 minutes each).
-- Full test suite: 244 passed with item 5 (about 6 minutes).
+- Full test suite: 244 passed with item 5 (about 6 minutes); item 4 run in progress (see commit).
 - `origin/main` is at `9274996` (the multilingual sections). Items 1, 2 and 5 are local and NOT pushed.
 
 ## Done (multilingual, local commits in order)
@@ -25,7 +25,8 @@ Last updated: 2026-12-31 (local, Asia/Karachi), after the section 5 commit `0344
 - Item 1 (settings and CLI, aspect accepted): done in this commit. ASPECT in run.py block, `--aspect`, config.yaml `aspect`, precedence CLI > block > config, printed and recorded, aspect in the hashes of keyframes, generated clips, titles, labels, preview and export. 9:16 and 1:1 are refused for dry runs until item 2 (layout) exists.
 - Item 2 (aspect layout): done in this commit. Keyframes, clips (crop to fill, never stretched), titles and labels (font shrinks to fit, 60% minimum), contact sheet, preview and timeline sequence size follow 16:9, 9:16 or 1:1. Dry runs at 9:16 and 1:1 (en) exit 0 and their outputs measure 1080x1920 and 1080x1080. Full suite 237 passed.
 - Item 2 commit: `da62bca` (local). Item 5 (Premiere project): done in the next commit. The timeline now has a `project` wrapper with five bins (Shots, Titles and labels, Narration lines, Music and ambience, Alternate takes with rejected video candidates and unchosen narration takes), one A1 clip per line (exact slices of the scaled narration stem, whole frames), clip names that carry track and shot (`V1 · S001 · ...`), chapter markers, transitions and SRT. Checked by 7 tests in `tests/test_premiere_project.py` and a real dry run (en, 16:9, 9 line clips, 3 markers, 24 alternate-take clips). Premiere import of this structure is NOT verified.
-- Item 4 (visual engines) and item 3 (GPU): not started.
+- Item 4 (visual engines), `pipeline/engines.py`: code-drawn scenes from JSON specs, kinds flow, cycle, cutaway and compare. Rules enforced: one idea (one sentence, at most 14 words), at most 5 labels, each at most 4 words, 2 to 5 stages for a flow, 3 to 5 for a cycle, at most 2 points per side for a compare. Blender and AI kinds are refused. Frames are drawn at the requested size (16:9, 9:16, 1:1) with a row layout for wide frames and a column for tall ones. A label that cannot fit raises an error rather than clipping. `render_clip` writes an mp4 through ffmpeg and validates frames and size. Tests: `tests/test_visual_engines.py` (46). NOT YET WIRED into the shot plan: no shot uses an engine scene yet, so dry runs do not use these scenes. Next step for this item.
+- Item 3 (GPU): not started. Needs a Kaggle T4 run; no GPU run has been done here.
 
 ## Failing
 
