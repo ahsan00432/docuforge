@@ -11,6 +11,7 @@
 Exit codes: 0 done, 2 config, environment or incomplete-bundle problem, 3 waiting at a human gate.
 """
 import argparse
+import hashlib
 import json
 import os
 import sys
@@ -27,6 +28,17 @@ from pipeline import stages as S  # noqa: E402
 from pipeline.errors import GateRequired  # noqa: E402
 from pipeline.resources import preflight  # noqa: E402
 from pipeline.state import Manifest, save_json_atomic  # noqa: E402
+
+# ===== EDIT HERE =====
+PROMPT = ""            # documentary idea, may be multi-line
+LANGUAGE = None        # "en" | "hi" | "ur"
+SOURCES = []           # files or URLs
+LENGTH_MINUTES = None
+# =====================
+# Precedence: command line (--prompt, --prompt-file, --language) > the block above > config.yaml.
+# Empty values ("", None, []) do not override the next level down.
+
+LANGUAGES = ("en", "hi", "ur")
 
 
 def default_out() -> Path:
@@ -50,6 +62,70 @@ def write_progress(bundle: Path, manifest: Manifest, status: str, note: str = ""
     (bundle / "logs" / "PROGRESS.md").parent.mkdir(parents=True, exist_ok=True)
     (bundle / "logs" / "PROGRESS.md").write_text("\n".join(l for l in lines if l is not None) + "\n", encoding="utf-8")
 
+
+
+def _empty(v) -> bool:
+    return v is None or v == "" or v == []
+
+
+def resolve_settings(cli: dict, block: dict, cfg: dict) -> dict:
+    """Effective settings with the level each value came from: command line > block > config.yaml."""
+    origin = {}
+
+    def pick(key, cli_value, block_value, cfg_value, default=None):
+        for level, value in (("command line", cli_value), ("run.py block", block_value), ("config.yaml", cfg_value)):
+            if not _empty(value):
+                origin[key] = level
+                return value
+        origin[key] = "default"
+        return default
+
+    prompt_text = None
+    if cli.get("prompt_file"):
+        prompt_text = Path(cli["prompt_file"]).read_text(encoding="utf-8").strip()
+    prompt = pick("prompt", cli.get("prompt") or prompt_text, block.get("PROMPT"), None, "")
+    language = pick("language", cli.get("language"), block.get("LANGUAGE"), cfg.get("language"), None)
+    sources = pick("sources", None, block.get("SOURCES"), cfg.get("sources"), [])
+    length = pick("length_minutes", None, block.get("LENGTH_MINUTES"), cfg.get("length_minutes"), None)
+    return {"prompt": prompt, "language": language, "sources": list(sources), "length_minutes": length,
+            "origin": origin}
+
+
+def check_settings(s: dict) -> list:
+    """Problems with the effective settings. Empty list means usable."""
+    errors = []
+    if s["language"] is not None and s["language"] not in LANGUAGES:
+        errors.append(f"language '{s['language']}' is not valid; use one of: {', '.join(LANGUAGES)}")
+    length = s["length_minutes"]
+    if length is not None and (isinstance(length, bool) or not isinstance(length, (int, float)) or length <= 0):
+        errors.append(f"length_minutes must be a positive number of minutes, got {length!r}")
+    for src in s["sources"]:
+        if not str(src).startswith(("http://", "https://")) and not Path(src).exists():
+            errors.append(f"source not found: {src}")
+    return errors
+
+
+def describe_settings(s: dict) -> list:
+    """Lines printed at startup, with the level each value came from."""
+    o = s["origin"]
+    lines = ["settings:",
+             f"  language: {s['language'] or '(not set)'} ({o['language']})",
+             f"  prompt: {len(s['prompt'])} chars ({o['prompt']})",
+             f"  sources: {len(s['sources'])} ({o['sources']})",
+             f"  length_minutes: {s['length_minutes'] if s['length_minutes'] is not None else '(not set)'} "
+             f"({o['length_minutes']})"]
+    if s["prompt"]:
+        lines.append("  warning: PROMPT is not yet used; the script is the built-in fixture in this build")
+    return lines
+
+
+def record_settings(manifest, s: dict):
+    """Write the effective settings into the manifest. The prompt itself is stored only as a hash."""
+    manifest.data["settings"] = {
+        "language": s["language"], "sources": list(s["sources"]), "length_minutes": s["length_minutes"],
+        "prompt_sha256": hashlib.sha256(s["prompt"].encode("utf-8")).hexdigest() if s["prompt"] else "",
+        "prompt_chars": len(s["prompt"]), "origin": dict(s["origin"]),
+    }
 
 def check_required(cfg: dict):
     return [k for k in ("topic", "language", "sources", "length_minutes") if not cfg.get(k)]
@@ -130,16 +206,17 @@ def cmd_approve(args, cfg, bundle, temp) -> int:
     return 0
 
 
-def cmd_dry_run(args, cfg, bundle, temp, out) -> int:
+def cmd_dry_run(args, cfg, bundle, temp, out, settings) -> int:
     bundle.mkdir(parents=True, exist_ok=True)
     report, problems = preflight(out, temp)
     print(json.dumps({"preflight": report, "problems": problems}, indent=2))
     log = make_logger(bundle)
     manifest = Manifest(bundle)
     manifest.data["mode"] = "dry-run"
+    record_settings(manifest, settings)
     manifest.save()
     ctx = S.Ctx(bundle=bundle, temp=temp, cfg=cfg, manifest=manifest, fixtures=ROOT / "fixtures",
-                dry_run=True, auto_approve=True, log=log)
+                dry_run=True, auto_approve=True, log=log, settings=settings)
     t0 = time.time()
     try:
         archive, rep = S.run_all(ctx)
@@ -159,9 +236,28 @@ def main(argv=None) -> int:
     ap.add_argument("command", choices=["preflight", "dry-run", "run", "resume", "export", "package", "approve"])
     ap.add_argument("gate", nargs="?", help="for approve: facts_and_script | visual_bible | candidates")
     ap.add_argument("--out", help="output root (default: /kaggle/working or ./out)")
+    ap.add_argument("--prompt", help="documentary idea (overrides PROMPT in run.py)")
+    ap.add_argument("--prompt-file", help="read the documentary idea from a text file")
+    ap.add_argument("--language", help="en | hi | ur (overrides LANGUAGE in run.py)")
     args = ap.parse_args(argv)
 
     cfg = yaml.safe_load((ROOT / "config.yaml").read_text(encoding="utf-8"))
+    settings = resolve_settings({"prompt": args.prompt, "prompt_file": args.prompt_file, "language": args.language},
+                                {"PROMPT": PROMPT, "LANGUAGE": LANGUAGE, "SOURCES": SOURCES,
+                                 "LENGTH_MINUTES": LENGTH_MINUTES}, cfg)
+    problems = check_settings(settings)
+    if problems:
+        for p in problems:
+            print(f"settings error: {p}")
+        return 2
+    for line in describe_settings(settings):
+        print(line)
+    if args.command == "dry-run" and settings["language"] is None:
+        settings["language"] = "en"
+        settings["origin"]["language"] = "dry-run default"
+    cfg["language"] = settings["language"]
+    cfg["sources"] = settings["sources"]
+    cfg["length_minutes"] = settings["length_minutes"]
     out = Path(args.out) if args.out else default_out()
     bundle = out / "project_bundle"
     temp = out / "temp"
@@ -182,7 +278,7 @@ def main(argv=None) -> int:
         return 0
 
     if args.command == "dry-run":
-        return cmd_dry_run(args, cfg, bundle, temp, out)
+        return cmd_dry_run(args, cfg, bundle, temp, out, settings)
 
     missing = check_required(cfg)
     if missing:

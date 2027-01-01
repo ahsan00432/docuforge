@@ -54,6 +54,7 @@ class Ctx:
     auto_approve: bool
     log: object = print
     flags: list = field(default_factory=list)
+    settings: dict = field(default_factory=dict)   # effective prompt, language, sources (see run.py)
 
     def p(self, *parts) -> Path:
         return self.bundle.joinpath(*parts)
@@ -290,7 +291,7 @@ def s01_research(ctx: Ctx):
     def produce(tmp):
         save_json_atomic(tmp, {"claims": list(accepted.values()), "rejected": rejected})
 
-    run_step(ctx.manifest, "s01_research", [src.read_text(encoding="utf-8")],
+    run_step(ctx.manifest, "s01_research", [src.read_text(encoding="utf-8"), ctx.settings.get("sources", [])],
              ctx.p("docs", "claims.json"), produce, qa.validate_json, min_bytes=2)
     lines = ["# Sources and claims", "", "| id | claim | source | location | confidence | status |", "|---|---|---|---|---|---|"]
     for c in accepted.values():
@@ -354,7 +355,11 @@ def s02_script(ctx: Ctx, claims: dict):
     if not any(ln["claim_ids"] for ln in script["lines"]):
         raise ValidationError("script has no factual lines")
 
-    run_step(ctx.manifest, "s02_script", [script, sorted(claims)], ctx.p("docs", "script.json"),
+    if ctx.settings.get("prompt"):
+        ctx.flag("script", "PROMPT is not yet used: the script is the built-in fixture in this build")
+    run_step(ctx.manifest, "s02_script",
+             [script, sorted(claims), ctx.settings.get("prompt", ""), ctx.settings.get("language")],
+             ctx.p("docs", "script.json"),
              lambda tmp: save_json_atomic(tmp, script), qa.validate_json, min_bytes=2)
     return script
 
@@ -441,7 +446,7 @@ def s03_narration(ctx: Ctx, script: dict):
             # Keep the take record beside the audio, so a cached run reports the same seed and attempts.
             save_json_atomic(take_record_path(ctx, ln["id"]), rec)
 
-        run_step(ctx.manifest, key, [speech, idx, tts, seed_base], out, produce,
+        run_step(ctx.manifest, key, [speech, idx, tts, seed_base, ctx.settings.get("language")], out, produce,
                  lambda p: qa.validate_wav(p), min_bytes=ctx.cfg["min_bytes"]["wav"])
         rec = results.get(ln["id"])
         if rec and rec["status"] == "needs_review":
