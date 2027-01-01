@@ -58,6 +58,7 @@ class Ctx:
     log: object = print
     flags: list = field(default_factory=list)
     settings: dict = field(default_factory=dict)   # effective prompt, language, sources (see run.py)
+    recordings_dir: Path = None                    # user recordings: <dir>/<lang>/<line_id>.wav (section 5)
 
     def p(self, *parts) -> Path:
         return self.bundle.joinpath(*parts)
@@ -401,7 +402,7 @@ def stub_tts(text: str, seed: int) -> np.ndarray:
 
 
 def stub_asr(text: str, attempt: int, line_id: str):
-    words = qa.words_for_compare(text)
+    words = text.split()   # the words as spoken; best_take reads each one in the line's own language
     if attempt == 1 and line_id == "L03" and len(words) > 3:
         return words[:-2]
     return words
@@ -439,23 +440,76 @@ def take_record_path(ctx: Ctx, line_id: str) -> Path:
     return ctx.p("docs", "narration_takes", f"{line_id}.json")
 
 
+RECORDINGS_DIR = Path(__file__).resolve().parents[1] / "recordings"
+MIN_RECORDING_RMS = 0.005
+
+
+def voice_source(p: languages.Profile, line_id: str, recordings_dir: Path, dry_run: bool):
+    """Where a line's audio comes from. A user recording always wins. Otherwise a dry run uses a labelled stub
+    and a real run stops with an error: there is no silent fallback to another engine or language."""
+    rec = Path(recordings_dir) / p.code / f"{line_id}.wav"
+    if rec.exists():
+        return "recording", rec
+    if dry_run:
+        return "stub", None
+    if p.tts_engine == "recording":
+        raise ValidationError(f"missing recording: recordings/{p.code}/{line_id}.wav. Urdu TTS is NOT VERIFIED, so "
+                              "each line needs your own recording; nothing is generated in its place.")
+    raise ValidationError(f"{p.tts_engine} ({p.name}) is not available in this build; a real run stops here. "
+                          "Use a dry run, or add the engine on Kaggle.")
+
+
+def file_digest(path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for block in iter(lambda: fh.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def load_recording(path: Path) -> np.ndarray:
+    """Read a user recording as mono float32 at the mixer rate. Silent or near-silent takes are rejected."""
+    from scipy.signal import resample_poly
+    data, sr = sf.read(path, dtype="float32", always_2d=True)
+    wav = data.mean(axis=1)
+    if sr != SR:
+        g = np.gcd(int(sr), int(SR))
+        wav = resample_poly(wav, SR // g, sr // g).astype(np.float32)
+    rms = float(np.sqrt(np.mean(wav.astype(np.float64) ** 2))) if len(wav) else 0.0
+    if rms < MIN_RECORDING_RMS:
+        raise ValidationError(f"recording {path} is silent or too quiet (rms {rms:.4f}); record it again")
+    return wav
+
+
 def s03_narration(ctx: Ctx, script: dict):
     tts = ctx.cfg["tts"]
     seed_base = ctx.cfg["seed_base"]
-    results = {}
+    lang = languages.profile(ctx_language(ctx))
+    rec_dir = ctx.recordings_dir or RECORDINGS_DIR
+    results, used_stub = {}, False
     for idx, ln in enumerate(script["lines"]):
-        speech = qa.normalize_for_speech(ln["text"], ctx_language(ctx))
+        speech = qa.normalize_for_speech(ln["text"], lang.code)
         out = ctx.p("media", "audio", "narration", f"{ln['id']}.wav")
         key = f"s03_narration:{ln['id']}"
+        source, rec_path = voice_source(lang, ln["id"], rec_dir, ctx.dry_run)
+        used_stub = used_stub or source == "stub"
+        rec_hash = file_digest(rec_path) if rec_path else None   # content, not the path string
 
-        def produce(tmp, ln=ln, speech=speech, idx=idx):
-            wav, rec = best_take(ln["id"], speech, idx, tts, seed_base, ctx_language(ctx))
+        def produce(tmp, ln=ln, speech=speech, idx=idx, source=source, rec_path=rec_path):
+            if source == "recording":
+                wav = load_recording(rec_path)
+                take = {"speech_text": speech, "source": "recording", "attempts": [], "chosen_seed": None,
+                        "errors": None, "allowed": None, "status": "done", "duration": len(wav) / SR,
+                        "note": "user recording; no ASR check was run on it"}
+            else:
+                wav, take = best_take(ln["id"], speech, idx, tts, seed_base, lang.code)
+                take["source"] = "stub"
             sf.write(tmp, wav, SR, format="WAV", subtype="FLOAT")
-            results[ln["id"]] = rec
+            results[ln["id"]] = take
             # Keep the take record beside the audio, so a cached run reports the same seed and attempts.
-            save_json_atomic(take_record_path(ctx, ln["id"]), rec)
+            save_json_atomic(take_record_path(ctx, ln["id"]), take)
 
-        run_step(ctx.manifest, key, [speech, idx, tts, seed_base, ctx.settings.get("language")], out, produce,
+        run_step(ctx.manifest, key, [speech, idx, tts, seed_base, lang.code, source, rec_hash], out, produce,
                  lambda p: qa.validate_wav(p), min_bytes=ctx.cfg["min_bytes"]["wav"])
         rec = results.get(ln["id"])
         if rec and rec["status"] == "needs_review":
@@ -463,6 +517,8 @@ def s03_narration(ctx: Ctx, script: dict):
             ctx.flag("narration", f"{ln['id']} failed speech QA after {len(rec['attempts'])} attempts; kept best take")
         elif rec is None and ctx.manifest.steps[key].get("status") == "needs_review":
             ctx.flag("narration", f"{ln['id']} needs review (cached)")
+    if used_stub:
+        ctx.flag("narration", f"{lang.name} narration is a silent stub in this dry run; planned engine: {lang.tts_note}")
     durations, report = {}, {}
     for ln in script["lines"]:
         info = sf.info(ctx.p("media", "audio", "narration", f"{ln['id']}.wav"))
