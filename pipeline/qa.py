@@ -11,50 +11,14 @@ from .errors import BadJson, ValidationError
 from .resources import find_bin
 
 # ---------- speech text normalization (keeps display text separately) ----------
-ONES = ("zero one two three four five six seven eight nine ten eleven twelve thirteen "
-        "fourteen fifteen sixteen seventeen eighteen nineteen").split()
-TENS = "_ _ twenty thirty forty fifty sixty seventy eighty ninety".split()
+# Number reading lives in languages.py (per language). These names stay for callers and tests.
+from .languages import ONES, en_int_to_words as int_to_words, _en_year_or_int  # noqa: E402,F401
 
 
-def int_to_words(n: int) -> str:
-    if n < 0:
-        return "minus " + int_to_words(-n)
-    if n < 20:
-        return ONES[n]
-    if n < 100:
-        return TENS[n // 10] + ("" if n % 10 == 0 else " " + ONES[n % 10])
-    if n < 1000:
-        rest = n % 100
-        return ONES[n // 100] + " hundred" + ("" if rest == 0 else " and " + int_to_words(rest))
-    for val, name in ((10**9, "billion"), (10**6, "million"), (1000, "thousand")):
-        if n >= val:
-            rest = n % val
-            joiner = "" if rest == 0 else (" and " if rest < 100 else " ")
-            return int_to_words(n // val) + " " + name + joiner + ("" if rest == 0 else int_to_words(rest))
-    return str(n)
-
-
-def _year_or_int(tok: str) -> str:
-    n = int(tok)
-    if 1100 <= n <= 2099 and len(tok) == 4:
-        hi, lo = divmod(n, 100)
-        if lo == 0:
-            return int_to_words(hi) + " hundred"
-        return int_to_words(hi) + " " + ("oh " + ONES[lo] if lo < 10 else int_to_words(lo))
-    return int_to_words(n)
-
-
-def normalize_for_speech(text: str) -> str:
-    """Expand numbers, years and percent signs into words for TTS input."""
-    def repl(m):
-        num, pct = m.group(1).replace(",", ""), m.group(2)
-        if "." in num:
-            a, b = num.split(".")
-            out = _year_or_int(a) + " point " + " ".join(ONES[int(c)] for c in b)
-        else:
-            out = _year_or_int(num)
-        return out + (" percent" if pct else "")
-    return re.sub(r"(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)(%?)", repl, text)
+def normalize_for_speech(text: str, language: str = "en") -> str:
+    """Expand numbers for TTS input, using the language's number reading."""
+    from .languages import profile
+    return profile(language).read_number(text)
 
 
 def words_for_compare(text: str):

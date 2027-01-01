@@ -1,0 +1,113 @@
+{
+  "_note": "PLACEHOLDER TRANSLATION: machine-drafted for the dry run. Needs native-speaker review before any real use. Structure matches sample_script.json.",
+  "title": "ساحلی چٹان پر چراغ",
+  "chapters": [
+    {
+      "id": "C1",
+      "title": "تعمیر"
+    },
+    {
+      "id": "C2",
+      "title": "نگہبان"
+    },
+    {
+      "id": "C3",
+      "title": "روشنی خاموش ہوتی ہے"
+    }
+  ],
+  "lines": [
+    {
+      "id": "L01",
+      "chapter": "C1",
+      "text": "ہر رات ایک اکیلی روشنی پانی پر گھومتی ہے۔",
+      "claim_ids": [],
+      "mood": "hushed",
+      "visual_idea": "dark sea, a distant beam",
+      "is_reconstruction": false
+    },
+    {
+      "id": "L02",
+      "chapter": "C1",
+      "text": "یہ مینار ۱۸۶۸ میں ایک پتھریلی چٹان پر بنایا گیا تھا۔",
+      "claim_ids": [
+        "C01"
+      ],
+      "mood": "steady",
+      "visual_idea": "stone tower on cliffs",
+      "is_reconstruction": true
+    },
+    {
+      "id": "L03",
+      "chapter": "C1",
+      "text": "اس کا چراغ ۱۰۱ برس تک ہر رات روشن رہا۔",
+      "claim_ids": [
+        "C02"
+      ],
+      "mood": "warm",
+      "visual_idea": "lamp room glowing",
+      "is_reconstruction": true
+    },
+    {
+      "id": "L04",
+      "chapter": "C2",
+      "text": "نگہبان صبح اور شام موسم کا حال قلم سے درج کرتے تھے، بغیر ناغے کے۔",
+      "claim_ids": [
+        "C03"
+      ],
+      "mood": "patient",
+      "visual_idea": "ledger and inkwell",
+      "is_reconstruction": true
+    },
+    {
+      "id": "L05",
+      "chapter": "C2",
+      "text": "پھر ۱۹۶۹ میں ایک طوفان آیا، جس نے بیرونی دیوار میں دراڑ ڈال دی۔",
+      "claim_ids": [
+        "C04"
+      ],
+      "mood": "tense",
+      "visual_idea": "waves against the wall",
+      "is_reconstruction": true
+    },
+    {
+      "id": "L06",
+      "chapter": "C2",
+      "text": "مرمت کا خرچ بجٹ کا ۳.۵ فیصد تھا۔",
+      "claim_ids": [
+        "C04"
+      ],
+      "mood": "dry",
+      "visual_idea": "scaffolding, a ledger page",
+      "is_reconstruction": false
+    },
+    {
+      "id": "L07",
+      "chapter": "C3",
+      "text": "روشنی ۱۹۹۵ میں خودکار کر دی گئی۔",
+      "claim_ids": [
+        "C05"
+      ],
+      "mood": "quiet",
+      "visual_idea": "empty lamp room",
+      "is_reconstruction": false
+    },
+    {
+      "id": "L08",
+      "chapter": "C3",
+      "text": "اب یہ ہر سال، اکیلے، اسی بے چین سمندر پر گھومتی ہے۔",
+      "claim_ids": [],
+      "mood": "reflective",
+      "visual_idea": "the beam crossing the sea",
+      "is_reconstruction": false
+    },
+    {
+      "id": "L09",
+      "chapter": "C3",
+      "text": "ہر رات ایک اکیلی روشنی پانی پر گھومتی ہے۔",
+      "claim_ids": [],
+      "mood": "hushed",
+      "visual_idea": "dark sea, the beam again",
+      "is_reconstruction": false
+    }
+  ]
+}

@@ -19,6 +19,7 @@ import soundfile as sf
 from PIL import Image, ImageDraw, ImageFont
 from scipy.ndimage import uniform_filter1d
 
+from . import languages
 from . import package as pkg
 from . import qa, timing, xml_export
 from .errors import GateRequired, ValidationError
@@ -330,8 +331,13 @@ def check_renderer_settings(cfg: dict):
         raise ValidationError("candidates need 1 <= candidates_default <= candidates_max <= 3 (three renderers)")
 
 
+def ctx_language(ctx: Ctx) -> str:
+    """The effective language: command line / run.py block / config (dry run defaults to en)."""
+    return ctx.settings.get("language") or ctx.cfg.get("language") or "en"
+
+
 def s02_script(ctx: Ctx, claims: dict):
-    src = ctx.fixtures / "sample_script.json"
+    src = ctx.fixtures / languages.profile(ctx_language(ctx)).fixture_script
     script = json.loads(src.read_text(encoding="utf-8"))
     check_chapters(script, ctx.cfg)
     chapter_ids = [c["id"] for c in script["chapters"]]
@@ -399,7 +405,7 @@ def stub_asr(text: str, attempt: int, line_id: str):
     return words
 
 
-def best_take(line_id, speech, idx, tts, seed_base):
+def best_take(line_id, speech, idx, tts, seed_base, language="en"):
     ref = qa.words_for_compare(speech)
     allowed = qa.allowed_errors(len(ref), tts["max_wer"])
     best = None
@@ -435,12 +441,12 @@ def s03_narration(ctx: Ctx, script: dict):
     seed_base = ctx.cfg["seed_base"]
     results = {}
     for idx, ln in enumerate(script["lines"]):
-        speech = qa.normalize_for_speech(ln["text"])
+        speech = qa.normalize_for_speech(ln["text"], ctx_language(ctx))
         out = ctx.p("media", "audio", "narration", f"{ln['id']}.wav")
         key = f"s03_narration:{ln['id']}"
 
         def produce(tmp, ln=ln, speech=speech, idx=idx):
-            wav, rec = best_take(ln["id"], speech, idx, tts, seed_base)
+            wav, rec = best_take(ln["id"], speech, idx, tts, seed_base, ctx_language(ctx))
             sf.write(tmp, wav, SR, format="WAV", subtype="FLOAT")
             results[ln["id"]] = rec
             # Keep the take record beside the audio, so a cached run reports the same seed and attempts.
@@ -744,12 +750,12 @@ def render_title(chapter, title, path):
     im.save(path, format="PNG")
 
 
-def render_label(path):
+def render_label(path, text="AI RECONSTRUCTION"):
     im = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     d = ImageDraw.Draw(im)
     f = ImageFont.truetype(FONT_B, 36)
     d.rounded_rectangle((60, H - 120, 60 + 520, H - 60), radius=12, fill=(0, 0, 0, 170))
-    d.text((90, H - 105), "AI RECONSTRUCTION", font=f, fill=(255, 255, 255, 255))
+    d.text((90, H - 105), text, font=f, fill=(255, 255, 255, 255))
     im.save(path, format="PNG")
 
 
@@ -761,7 +767,8 @@ def s07_graphics(ctx: Ctx, script: dict):
                  lambda tmp, ch=ch: render_title(ch, title, tmp), qa.validate_png,
                  min_bytes=ctx.cfg["min_bytes"]["png"])
     out = ctx.p("media", "graphics", "label_ai_reconstruction.png")
-    run_step(ctx.manifest, "s07_label", ["AI RECONSTRUCTION", "v1"], out, render_label,
+    label = languages.profile(ctx_language(ctx)).label_ai_reconstruction
+    run_step(ctx.manifest, "s07_label", [label, "v1"], out, lambda tmp: render_label(tmp, label),
              lambda p: Image.open(p).size == (W, H), min_bytes=1000)
     ctx.flag("graphics", STUB_NOTES["text"])
 
