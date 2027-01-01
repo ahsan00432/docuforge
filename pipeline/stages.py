@@ -80,13 +80,14 @@ def file_digest(path) -> str:
     return h.hexdigest()
 
 
-def finish_inputs(ctx: "Ctx", shots, total):
+def finish_inputs(ctx: "Ctx", shots, total, overlays=()):
     """Inputs for the preview: frame count, shot order and handles, transitions, fades, every selected clip,
-    and the audio mix."""
+    the audio mix, and the titles and labels (their frames and their content)."""
     clips = {s["id"]: file_digest(ctx.p("media", "video", "selected", f"{s['id']}.mp4")) for s in shots}
+    marks = [[p.name, a, b, file_digest(p)] for p, a, b in overlays]
     return [total, [[s["id"], s["media_in"], s["len_frames"]] for s in shots], transitions_for(ctx, shots),
             fade_frames(ctx.cfg), clips, file_digest(ctx.p("media", "audio", "mix_master.wav")), VIDEO_VERSION,
-            aspect_of(ctx)]
+            aspect_of(ctx), marks]
 
 
 def sound_inputs(ctx: "Ctx", name, starts, total, durations):
@@ -124,8 +125,29 @@ def fade_frames(cfg: dict) -> int:
     return round(cfg["transitions"]["fade_sec"] * timing.FPS)
 
 
+TITLE_FRAMES = 48   # a chapter title card stays on screen this long (2 s at 24 fps), as in the sequence
+
+
+def preview_overlays(bundle, shots, script):
+    """Titles and AI labels drawn over the preview: (png, first_frame, end_frame), end exclusive.
+    A chapter title sits on the first shot of its chapter; the AI label covers each reconstruction shot."""
+    g = Path(bundle) / "media" / "graphics"
+    first = {}
+    for s in shots:
+        first.setdefault(s["chapter"], s)
+    out = []
+    for ch in script["chapters"]:
+        sh = first.get(ch["id"])
+        if sh is not None:
+            out.append((g / f"title_{ch['id']}.png", sh["start"], sh["start"] + TITLE_FRAMES))
+    for s in shots:
+        if s.get("is_reconstruction"):
+            out.append((g / "label_ai_reconstruction.png", s["start"], s["end"]))
+    return out
+
+
 def build_preview(ffmpeg, shots, transitions, fade, clip_paths, audio, out, total, workdir, fps=timing.FPS,
-                  size=(W, H)):
+                  size=(W, H), overlays=()):
     """Build preview.mp4 with the transitions, in small ffmpeg runs (each opens at most three inputs).
 
     Parts, in playback order: a body per shot (its frames between transitions) and a transition clip per cut.
@@ -210,7 +232,22 @@ def build_preview(ffmpeg, shots, transitions, fade, clip_paths, audio, out, tota
     video_only = workdir / "video.mp4"
     run([ffmpeg, "-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", str(listfile), "-c", "copy",
          str(video_only)])
-    run([ffmpeg, "-v", "error", "-y", "-i", str(video_only), "-i", str(audio), "-map", "0:v", "-map", "1:a",
+    picture = video_only
+    if overlays:
+        # Titles and labels: one overlay per PNG, on for its frame range. A still PNG repeats its last frame.
+        picture = workdir / "picture.mp4"
+        cmd = [ffmpeg, "-v", "error", "-y", "-i", str(video_only)]
+        for path, _, _ in overlays:
+            cmd += ["-i", str(path)]
+        chain, prev = [], "[0:v]"
+        for k, (_, a, b) in enumerate(overlays):
+            label = "[vout]" if k == len(overlays) - 1 else f"[o{k}]"
+            chain.append(f"{prev}[{k + 1}:v]overlay=enable='between(n,{a},{b - 1})'{label}")
+            prev = label
+        cmd += ["-filter_complex", ";".join(chain), "-map", "[vout]", "-c:v", "libx264", "-preset", "veryfast",
+                "-crf", "23", "-pix_fmt", "yuv420p", "-r", str(fps), str(picture)]
+        run(cmd)
+    run([ffmpeg, "-v", "error", "-y", "-i", str(picture), "-i", str(audio), "-map", "0:v", "-map", "1:a",
          "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-t", f"{total / fps:.6f}", "-movflags", "+faststart",
          str(out)])
     return out
@@ -1051,12 +1088,14 @@ def s09_finish(ctx: Ctx, shots, total: int):
     out = ctx.bundle / "preview.mp4"
     trans = transitions_for(ctx, shots)
     fade = fade_frames(ctx.cfg)
+    script = json.loads(ctx.p("docs", "script.json").read_text(encoding="utf-8"))
+    overlays = preview_overlays(ctx.bundle, shots, script)
 
     def produce(tmp):
         build_preview(ffmpeg, shots, trans, fade, clips, master, tmp, total, ctx.temp / "preview_parts",
-                      size=size_of(ctx))
+                      size=size_of(ctx), overlays=overlays)
 
-    run_step(ctx.manifest, "s09_finish:preview", finish_inputs(ctx, shots, total), out, produce,
+    run_step(ctx.manifest, "s09_finish:preview", finish_inputs(ctx, shots, total, overlays), out, produce,
              lambda p: qa.validate_video(p, expect_frames=total, expect_size=size_of(ctx)),
              min_bytes=ctx.cfg["min_bytes"]["mp4"])
 
