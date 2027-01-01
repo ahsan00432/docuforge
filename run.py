@@ -27,7 +27,7 @@ sys.path.insert(0, str(ROOT))
 from pipeline import stages as S  # noqa: E402
 from pipeline.layout import layout_for  # noqa: E402
 from pipeline.aspect import ASPECTS, DEFAULT as DEFAULT_ASPECT, frame_size  # noqa: E402
-from pipeline.errors import GateRequired  # noqa: E402
+from pipeline.errors import GateRequired, TimeBudgetExceeded  # noqa: E402
 from pipeline.resources import preflight  # noqa: E402
 from pipeline.state import Manifest, save_json_atomic  # noqa: E402
 from pipeline import restore as R  # noqa: E402
@@ -45,6 +45,14 @@ MAX_HOURS = 11.0      # stop safely before the session limit (Kaggle GPU session
 # Empty values ("", None, []) do not override the next level down.
 
 LANGUAGES = ("en", "hi", "ur")
+SESSION_START = time.monotonic()   # this session's start; MAX_HOURS is counted from here
+STOP_MARGIN_SEC = 15 * 60          # no new item starts inside this margin before the limit
+STOPPED_EXIT = 4                   # exit code: stopped safely before the limit; run again to continue
+
+
+def session_deadline() -> float:
+    """Monotonic time after which no new item starts. Items already running are finished, then state is saved."""
+    return SESSION_START + MAX_HOURS * 3600 - STOP_MARGIN_SEC
 
 
 def default_out() -> Path:
@@ -227,6 +235,9 @@ def cmd_dry_run(args, cfg, bundle, temp, out, settings) -> int:
     manifest.data["mode"] = "dry-run"
     record_settings(manifest, settings)
     manifest.save()
+    manifest.deadline = session_deadline()
+    line, _info = R.resume_line(manifest, restored=getattr(args, "restored", 0))
+    log(line)
     ctx = S.Ctx(bundle=bundle, temp=temp, cfg=cfg, manifest=manifest, fixtures=ROOT / "fixtures",
                 dry_run=True, auto_approve=True, log=log, settings=settings)
     t0 = time.time()
@@ -236,6 +247,14 @@ def cmd_dry_run(args, cfg, bundle, temp, out, settings) -> int:
         write_progress(bundle, manifest, "waiting at gate", f"gate '{g}' needs approval")
         log(f"waiting at gate '{g}'. State saved; approve, then resume.")
         return 3
+    except TimeBudgetExceeded as t:
+        # The item that was running has finished and been saved; the next one was not started.
+        manifest.save()
+        _line, info = R.resume_line(manifest, restored=getattr(args, "restored", 0))
+        write_progress(bundle, manifest, "stopped safely (session time limit)", str(t))
+        log(f"stopped safely before MAX_HOURS={MAX_HOURS}: {t}")
+        log(f"{_line}")
+        return STOPPED_EXIT
     write_progress(bundle, manifest, "packaged", f"archive {archive.name}")
     log(f"done in {time.time() - t0:.1f}s: {archive} ({rep})")
     save_json_atomic(bundle / "logs" / "summary.json", {"archive": str(archive), "report": rep,
@@ -305,8 +324,10 @@ def main(argv=None) -> int:
     cfg["delivery"] = list(frame_size(settings["aspect"]))   # the frame size follows the aspect ratio
     out = Path(args.out) if args.out else default_out()
     restore_lines = []
+    args.restored = 0
     if args.command in ("dry-run", "run", "resume"):
-        restore_previous_output(out, settings, restore_lines.append)
+        stats = restore_previous_output(out, settings, restore_lines.append)
+        args.restored = stats["copied"] if stats else 0
     bundle, temp, _releases = layout_for(out, cfg["language"] or "en")   # one bundle and archive set per language
     for line in restore_lines:                                          # restore messages go to the run log too
         print(line)

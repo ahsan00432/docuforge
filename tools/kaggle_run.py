@@ -284,7 +284,11 @@ def main() -> int:
         log("no CUDA GPU visible to torch: this run cannot use the GPU models")
     else:
         log(f"GPU visible: {report['gpu']} ({report['vram_gb']} GB)")
-    return run_pipeline(py, REPO_DIR, PROMPT, LANGUAGE, ASPECT, OUT_DIR)
+    rc = run_pipeline(py, REPO_DIR, PROMPT, LANGUAGE, ASPECT, OUT_DIR)
+    if rc == 4:
+        log("stopped safely before the session limit. Nothing is half-written. Start a new session with this "
+            "output attached (set RESTORE_FROM to its folder) and run the cell again to continue.")
+    return rc
 
 
 if __name__ == "__main__":

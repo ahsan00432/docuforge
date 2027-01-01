@@ -107,6 +107,10 @@ def run_step(m: Manifest, key, inputs, out_path, produce, validate, min_bytes=1,
     check_deadline(m)
     out = Path(out_path)
     h = sha256_of(*inputs, code_version)
+    plan = m.data.setdefault("plan", [])
+    if key not in plan:                  # the plan: every step this bundle has reached, in order (for the resume log)
+        plan.append(key)
+        m.save()
     rec = m.steps.get(key)
     if rec and rec.get("hash") == h and rec.get("status") in ("done", "needs_review") \
             and out.exists() and out.stat().st_size >= min_bytes and validate(out):

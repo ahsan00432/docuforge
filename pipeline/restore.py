@@ -140,6 +140,26 @@ def copy_without_overwrite(src_out: Path, dst_out: Path, log=print) -> dict:
     return stats
 
 
+# ---------------------------------------------------------------- LOG
+def resume_line(manifest, restored: int):
+    """The one-line resume report: restored N, skipped N, remaining N, and the next step.
+
+    skipped = steps of the saved plan whose recorded files are present (they will not run again).
+    remaining = the other steps of the saved plan. With no saved plan the remaining count is unknown.
+    """
+    plan = list(manifest.data.get("plan", []))
+    if not plan:
+        nxt = "first step of the pipeline (no saved plan yet)"
+        return (f"resume: restored {restored}, skipped 0, remaining unknown; next step: {nxt}",
+                {"restored": restored, "skipped": 0, "remaining": None, "next": nxt})
+    done = [k for k in plan if isinstance(manifest.steps.get(k), dict)
+            and manifest.steps[k].get("status") in ("done", "needs_review")]
+    todo = [k for k in plan if k not in done]
+    nxt = todo[0] if todo else "none: every saved step is complete (run package or export if needed)"
+    line = f"resume: restored {restored}, skipped {len(done)}, remaining {len(todo)}; next step: {nxt}"
+    return line, {"restored": restored, "skipped": len(done), "remaining": len(todo), "next": nxt}
+
+
 # ---------------------------------------------------------------- VERIFY
 # Pipeline order of the step families (keys look like "<family>" or "<family>:<item>").
 STAGE_ORDER = ("s01_research", "s02_script", "s02b_visual_bible", "s03_narration", "s04_shots",
