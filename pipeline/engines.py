@@ -14,7 +14,7 @@ from PIL import Image, ImageChops, ImageDraw
 from . import qa
 from .errors import ValidationError
 
-from .graphics import GraphicsError, draw_checked, fit_font
+from .graphics import GraphicsError, draw_checked, fit_font, load_font, text_kwargs
 from .languages import profile
 
 KINDS = ("flow", "cycle", "cutaway", "compare")
@@ -97,10 +97,25 @@ def _font(p, size, text, max_w):
 
 
 def _text(d, p, xy, text, box, size, fill=INK):
-    """Draw one label centred on xy, inside box. Fits it first: shrinks, or raises."""
+    """Draw one label centred on xy, inside box. Shrinks until it fits the box's width AND height (Nastaliq
+    needs more height than Latin at the same size), then draws it, or raises EngineError."""
     left, top, right, bottom = box
+    max_h = (bottom - top) - 8
     font = _font(p, size, text, (right - left) - 16)
-    draw_checked(d, xy, text, font, p, fill, "mm", box)
+    s, floor = size, max(16, round(size * 0.6))
+    while True:
+        bb = d.textbbox(xy, text, font=font, anchor="mm", **text_kwargs(p))
+        if bb[3] - bb[1] <= max_h or s <= floor:
+            break
+        s -= 4
+        font = load_font(p, s, bold=True)
+    bb = d.textbbox(xy, text, font=font, anchor="mm", **text_kwargs(p))
+    # centre the measured ink box in the label box (the "mm" anchor is not the ink centre for Nastaliq)
+    xy = (xy[0] + ((left + right) - (bb[0] + bb[2])) / 2, xy[1] + ((top + bottom) - (bb[1] + bb[3])) / 2)
+    try:
+        draw_checked(d, xy, text, font, p, fill, "mm", box)
+    except GraphicsError as e:
+        raise EngineError(f"label does not fit this frame: {e}")
 
 
 def _row_boxes(n, w, h):

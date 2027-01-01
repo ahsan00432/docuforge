@@ -1,0 +1,121 @@
+{
+  "_note": "DRY-RUN FIXTURE (hi) for 'How a water pump works'. Machine-drafted translation of the English placeholder script; NEEDS NATIVE-SPEAKER REVIEW. Facts are placeholders.",
+  "title": "How a Water Pump Works",
+  "chapters": [
+    {
+      "id": "C1",
+      "title": "पानी उठाना"
+    },
+    {
+      "id": "C2",
+      "title": "इम्पेलर चलाना"
+    },
+    {
+      "id": "C3",
+      "title": "दोबारा शुरू करना"
+    }
+  ],
+  "lines": [
+    {
+      "id": "L01",
+      "chapter": "C1",
+      "text": "पंप पानी ऊपर टंकी तक ले जाता है।",
+      "claim_ids": [
+        "C01"
+      ],
+      "mood": "plain",
+      "visual_idea": "water rising through a pipe",
+      "is_reconstruction": false,
+      "scene": {
+        "kind": "flow",
+        "idea": "Water moves from the well to the tank.",
+        "stages": [
+          "कुआँ",
+          "पंप",
+          "टंकी"
+        ]
+      }
+    },
+    {
+      "id": "L02",
+      "chapter": "C1",
+      "text": "घूमता इम्पेलर पानी बाहर धकेलता है।",
+      "claim_ids": [
+        "C02"
+      ],
+      "mood": "plain",
+      "visual_idea": "inside the pump housing",
+      "is_reconstruction": false,
+      "scene": {
+        "kind": "cutaway",
+        "idea": "Inside the pump, the impeller pushes water outward.",
+        "outside": "पंप का ढाँचा",
+        "inside": "इम्पेलर",
+        "parts": [
+          "इनलेट",
+          "वेन"
+        ]
+      }
+    },
+    {
+      "id": "L03",
+      "chapter": "C1",
+      "text": "पानी दबाव से आउटलेट से निकलता है।",
+      "claim_ids": [
+        "C03"
+      ],
+      "mood": "plain",
+      "visual_idea": "water leaving a pipe",
+      "is_reconstruction": false
+    },
+    {
+      "id": "L04",
+      "chapter": "C2",
+      "text": "मोटर इम्पेलर की शाफ़्ट घुमाती है।",
+      "claim_ids": [
+        "C04"
+      ],
+      "mood": "plain",
+      "visual_idea": "motor and shaft",
+      "is_reconstruction": false,
+      "scene": {
+        "kind": "flow",
+        "idea": "The motor turns the impeller.",
+        "stages": [
+          "मोटर",
+          "शाफ़्ट",
+          "इम्पेलर"
+        ]
+      }
+    },
+    {
+      "id": "L05",
+      "chapter": "C3",
+      "text": "चलाने से पहले पानी भरना पड़ता है।",
+      "claim_ids": [
+        "C05"
+      ],
+      "mood": "plain",
+      "visual_idea": "water returning to the pump",
+      "is_reconstruction": false,
+      "scene": {
+        "kind": "cycle",
+        "idea": "Water must return to the pump to start it.",
+        "stages": [
+          "पंप",
+          "पाइप",
+          "टंकी"
+        ]
+      }
+    },
+    {
+      "id": "L06",
+      "chapter": "C3",
+      "text": "रुकने पर पानी नीचे गिर जाता है।",
+      "claim_ids": [],
+      "mood": "plain",
+      "visual_idea": "still water in a pipe",
+      "is_reconstruction": false
+    }
+  ]
+}
