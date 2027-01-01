@@ -50,6 +50,17 @@ STOP_MARGIN_SEC = 15 * 60          # no new item starts inside this margin befor
 STOPPED_EXIT = 4                   # exit code: stopped safely before the limit; run again to continue
 
 
+def temp_dir_for(out: Path, default_temp: Path) -> Path:
+    """Scratch folder. Kaggle output (/kaggle/working) keeps scratch in /kaggle/temp, never in the output folder.
+    DOCUFORGE_TEMP overrides the root. Local runs keep the layout's own temp folder."""
+    override = os.environ.get("DOCUFORGE_TEMP")
+    if override:
+        return Path(override) / Path(default_temp).name
+    if Path(out).resolve() == Path("/kaggle/working"):
+        return Path("/kaggle/temp") / Path(default_temp).name
+    return Path(default_temp)
+
+
 def session_deadline() -> float:
     """Monotonic time after which no new item starts. Items already running are finished, then state is saved."""
     return SESSION_START + MAX_HOURS * 3600 - STOP_MARGIN_SEC
@@ -329,6 +340,7 @@ def main(argv=None) -> int:
         stats = restore_previous_output(out, settings, restore_lines.append)
         args.restored = stats["copied"] if stats else 0
     bundle, temp, _releases = layout_for(out, cfg["language"] or "en")   # one bundle and archive set per language
+    temp = temp_dir_for(out, temp)                                       # scratch never lands in the output
     for line in restore_lines:                                          # restore messages go to the run log too
         print(line)
         make_logger(bundle)(line)
