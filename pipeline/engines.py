@@ -26,6 +26,8 @@ BG = (18, 22, 30)
 INK = (240, 236, 226)
 ACCENT = (235, 180, 70)
 BOX = (38, 46, 62)
+DOT_RADIUS = 14
+ARROW = 18          # arrowhead length in pixels
 
 
 class EngineError(ValidationError):
@@ -118,6 +120,93 @@ def _row_boxes(n, w, h):
     return boxes, horizontal
 
 
+def _arrowhead(x0, y0, x1, y1, size=ARROW):
+    """Triangle with its tip at (x1, y1), pointing along the direction from (x0, y0)."""
+    ang = math.atan2(y1 - y0, x1 - x0)
+    wing = 0.5
+    left = (x1 - size * math.cos(ang - wing), y1 - size * math.sin(ang - wing))
+    right = (x1 - size * math.cos(ang + wing), y1 - size * math.sin(ang + wing))
+    return [(x1, y1), left, right]
+
+
+def _flow_geometry(n, w, h):
+    """Boxes and one arrowhead per connector. Each tip stops 2 px short of the next box's edge."""
+    boxes, horizontal = _row_boxes(n, w, h)
+    arrows = []
+    for k in range(n - 1):
+        a, b = boxes[k], boxes[k + 1]
+        if horizontal:
+            y = (a[1] + a[3]) / 2
+            arrows.append(_arrowhead(a[2], y, b[0] - 2, y))
+        else:
+            x = (a[0] + a[2]) / 2
+            arrows.append(_arrowhead(x, a[3], x, b[1] - 2))
+    return boxes, arrows
+
+
+def _cycle_arrows(n, w, h):
+    """One arrowhead per gap on the ring, at its middle, pointing the way the dot travels."""
+    pos, box_w, box_h, rx, ry = _cycle_layout(n, w, h)
+    cx, cy = w / 2, h / 2
+    out = []
+    for k in range(n):
+        th = -math.pi / 2 + 2 * math.pi * (k + 0.5) / n
+        px, py = cx + rx * math.cos(th), cy + ry * math.sin(th)
+        tx, ty = -rx * math.sin(th), ry * math.cos(th)
+        norm = math.hypot(tx, ty) or 1.0
+        tx, ty = tx / norm, ty / norm
+        half = ARROW * 0.6
+        out.append(_arrowhead(px - tx * half, py - ty * half, px + tx * half, py + ty * half))
+    return out
+
+
+def _dist_to_box(pt, box):
+    """Distance from a point to a box (0 when inside it)."""
+    x, y = pt
+    dx = max(box[0] - x, 0, x - box[2])
+    dy = max(box[1] - y, 0, y - box[3])
+    return math.hypot(dx, dy)
+
+
+def _cycle_dot_path(n, w, h):
+    """Position of the moving dot for t in 0..1 (one loop). The dot moves only through the gaps between stage
+    boxes: in each gap it keeps to the arc whose every point clears all the boxes by the dot's radius."""
+    pos, box_w, box_h, rx, ry = _cycle_layout(n, w, h)
+    cx, cy = w / 2, h / 2
+    boxes = [(x - box_w / 2, y - box_h / 2, x + box_w / 2, y + box_h / 2) for x, y in pos]
+    clear = DOT_RADIUS + 4
+    step = 2 * math.pi / n
+
+    def at(th):
+        return cx + rx * math.cos(th), cy + ry * math.sin(th)
+
+    def arc_clear(a0, a1):
+        for i in range(41):
+            x, y = at(a0 + (a1 - a0) * i / 40)
+            if any(_dist_to_box((x, y), b) <= clear for b in boxes):
+                return False
+        return True
+
+    insets = []
+    for k in range(n):
+        a0 = -math.pi / 2 + step * k
+        delta = 0.0
+        while delta < step / 2 and not arc_clear(a0 + delta, a0 + step - delta):
+            delta += 0.002
+        insets.append(delta)
+
+    def path(t):
+        t = t % 1.0
+        seg = t * n
+        k = min(int(seg), n - 1)
+        f = seg - k
+        a0 = -math.pi / 2 + step * k
+        lo, hi = a0 + insets[k], a0 + step - insets[k]
+        return at(lo + (hi - lo) * f)
+
+    return path
+
+
 def _size_for(w, h):
     return max(18, round(min(w, h) * 0.05))
 
@@ -143,13 +232,22 @@ def _draw_flow(d, spec, t, w, h, p):
             if arrow > 0:
                 x0, y0 = (box[2], cy) if horizontal else (cx, box[3])
                 x1, y1 = (nxt[0], cy) if horizontal else (cx, nxt[1])
-                d.line((x0, y0, x0 + (x1 - x0) * arrow, y0 + (y1 - y0) * arrow), fill=ACCENT, width=8)
+                tip_x, tip_y = x1 - 2 * (1 if horizontal else 0), y1 - 2 * (0 if horizontal else 1)
+                d.line((x0, y0, x0 + (tip_x - x0) * arrow, y0 + (tip_y - y0) * arrow), fill=ACCENT, width=8)
+                if arrow >= 1:
+                    d.polygon(_arrowhead(x0, y0, tip_x, tip_y), fill=ACCENT)
 
 
 def _cycle_layout(n, w, h):
-    """Centres of n stages on an ellipse, and the stage box size. Every box lies inside the frame."""
+    """Centres of n stages on an ellipse, and the stage box size. Every box lies inside the frame, and a box is
+    no wider than the gap to its neighbours allows (so the moving dot has a clear path between boxes)."""
     box_w, box_h = min(w, h) * 0.42, min(w, h) * 0.12
-    rx = (w - box_w) / 2 * 0.9          # horizontal room left after the box, with a margin
+    for _ in range(4):   # the ring depends on the box, and the box on the ring's spacing: settle both
+        rx = (w - box_w) / 2 * 0.9
+        ry = (h - box_h) / 2 * 0.85
+        chord = 2 * min(rx, ry) * math.sin(math.pi / n)
+        box_w = min(min(w, h) * 0.42, 0.8 * chord)
+    rx = (w - box_w) / 2 * 0.9
     ry = (h - box_h) / 2 * 0.85
     cx, cy = w / 2, h / 2
     centres = []
@@ -170,14 +268,11 @@ def _draw_cycle(d, spec, t, w, h, p):
         box = (x - box_w / 2, y - box_h / 2, x + box_w / 2, y + box_h / 2)
         d.rounded_rectangle(box, radius=16, fill=BOX)
         _text(d, p, (x, y), label, box, size)
-    # One dot travels once round the loop; the stage it is at is outlined.
-    pos_t = (t * n) % n
-    k = int(pos_t)
-    frac = pos_t - k
-    x0, y0 = pos[k]
-    x1, y1 = pos[(k + 1) % n]
-    dx, dy = x0 + (x1 - x0) * frac, y0 + (y1 - y0) * frac
-    d.ellipse((dx - 14, dy - 14, dx + 14, dy + 14), fill=ACCENT)
+    for poly in _cycle_arrows(n, w, h):
+        d.polygon(poly, fill=ACCENT)
+    # The dot goes round twice during the clip, only through the gaps between the boxes.
+    dx, dy = _cycle_dot_path(n, w, h)((t * 2) % 1.0)
+    d.ellipse((dx - DOT_RADIUS, dy - DOT_RADIUS, dx + DOT_RADIUS, dy + DOT_RADIUS), fill=ACCENT)
 
 
 def _panels(w, h):
