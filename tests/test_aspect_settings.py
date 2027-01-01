@@ -107,9 +107,3 @@ def test_aspect_is_in_the_preview_and_export_step_hashes(tmp_path):
     assert "1:1" in S.finish_inputs(ctx, [], 0)
     assert "1:1" in S.export_inputs(ctx, {"video": {}, "audio": {}})
 
-
-def test_non_16_9_dry_run_is_refused_clearly_until_layout_exists(tmp_path, capsys):
-    rc = run.main(["dry-run", "--aspect", "9:16", "--out", str(tmp_path / "o")])
-    assert rc == 2
-    assert "recorded" in capsys.readouterr().out
-    assert not (tmp_path / "o").exists() or not any((tmp_path / "o").iterdir())

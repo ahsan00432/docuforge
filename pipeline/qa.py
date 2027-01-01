@@ -104,6 +104,15 @@ def video_frames(path):
             "height": int(s.get("height", 0)), "codec": s.get("codec_name"), "fps": s.get("r_frame_rate")}
 
 
+def video_size(path):
+    """(width, height) of the first video stream, or None."""
+    info = _ffprobe_json(path, ("-select_streams", "v:0", "-show_entries", "stream=width,height"))
+    if not info or not info.get("streams"):
+        return None
+    s = info["streams"][0]
+    return (int(s["width"]), int(s["height"]))
+
+
 def validate_video(path, expect_frames=None, expect_size=None) -> bool:
     info = video_frames(path)
     if not info or info["frames"] <= 0:

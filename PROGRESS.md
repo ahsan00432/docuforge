@@ -8,7 +8,7 @@ Last updated: 2026-12-31 (local, Asia/Karachi), after the section 5 commit `0344
 
 - Multilingual work (English, Hindi, Urdu) is in progress. Sections 1 to 6 are committed or ready to commit; sections 7 to 9 are open (see Next).
 - Dry run exits 0 in `en`, `hi` and `ur` on the final code (each into its own folder, about 3 minutes each).
-- Full test suite: 218 passed after item 1 (about 4.5 minutes).
+- Full test suite: 237 passed after item 2 (about 6 minutes).
 - `origin/main` is at `af3b1e8` (pushed bug-fix pass). All commits below are local and NOT pushed.
 
 ## Done (multilingual, local commits in order)
@@ -23,7 +23,8 @@ Last updated: 2026-12-31 (local, Asia/Karachi), after the section 5 commit `0344
 ## Current task: DocuForge settings, aspect, GPU, visual engines, Premiere project
 
 - Item 1 (settings and CLI, aspect accepted): done in this commit. ASPECT in run.py block, `--aspect`, config.yaml `aspect`, precedence CLI > block > config, printed and recorded, aspect in the hashes of keyframes, generated clips, titles, labels, preview and export. 9:16 and 1:1 are refused for dry runs until item 2 (layout) exists.
-- Items 2, 5, 4, 3: not started.
+- Item 2 (aspect layout): done in this commit. Keyframes, clips (crop to fill, never stretched), titles and labels (font shrinks to fit, 60% minimum), contact sheet, preview and timeline sequence size follow 16:9, 9:16 or 1:1. Dry runs at 9:16 and 1:1 (en) exit 0 and their outputs measure 1080x1920 and 1080x1080. Full suite 237 passed.
+- Items 5, 4, 3: not started.
 
 ## Failing
 

@@ -90,8 +90,9 @@ def build_xml_tree(seq: dict) -> ET.ElementTree:
     fmt = _sub(v, "format")
     sc = _sub(fmt, "samplecharacteristics")
     _rate(sc)
-    _sub(sc, "width", 1920)
-    _sub(sc, "height", 1080)
+    width, height = seq.get("size", (1920, 1080))
+    _sub(sc, "width", width)
+    _sub(sc, "height", height)
     _sub(sc, "pixelaspectratio", "square")
     for name in sorted(seq["video"]):
         track = _sub(v, "track")

@@ -13,7 +13,7 @@ chapters: 3              # must equal the number of chapters in the script (chec
 target_seconds: [60, 70] # runtime target; a flag is raised outside this range
 
 # Delivery is fixed by the renderer; these are checked against the build, not changed by config.
-delivery: [1920, 1080]
+delivery: [1920, 1080]   # follows `aspect`: 16:9 = 1920x1080, 9:16 = 1080x1920, 1:1 = 1080x1080 (set by run.py)
 fps: 24
 
 # Shot plan (seconds). Used by timing.build_plan.

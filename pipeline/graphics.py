@@ -106,38 +106,53 @@ def _check_glyphs(strings, p: Profile):
                 raise GraphicsError(f"{p.name} font {Path(font_path).name} has no glyph for {missing} in {s[:30]!r}")
 
 
-FRAME = (MARGIN, MARGIN, W - MARGIN, H - MARGIN)
+def fit_font(text: str, p: Profile, base: int, bold: bool, max_width: int):
+    """The largest font size up to `base` whose text fits `max_width`. Raises when even a small size does not fit."""
+    size, floor = base, max(16, round(base * 0.6))     # shrink to at most 60% of the base size, then refuse
+    while size >= floor:
+        font = load_font(p, size, bold=bold)
+        if text_width(text, font) <= max_width:
+            return font
+        size -= 4
+    raise GraphicsError(f"text would be clipped: it does not fit the frame even at {floor}px: {text[:30]!r}")
 
 
-def render_title(chapter, title, path, p: Profile = None):
-    """Transparent title card: only the text is drawn, so the footage underneath stays visible."""
+def render_title(chapter, title, path, p: Profile = None, size=(W, H)):
+    """Transparent title card: only the text is drawn, so the footage underneath stays visible.
+    Text is centred; font sizes scale with the frame and shrink to fit its width."""
     p = p or profile("en")
+    w, h = size
+    frame = (MARGIN, MARGIN, w - MARGIN, h - MARGIN)
+    scale = min(w, h) / 1080
     _check_glyphs([chapter["title"], title], p)
-    im = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    im = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     d = ImageDraw.Draw(im)
-    big, small = load_font(p, 96, bold=True), load_font(p, 44)
+    max_w = w - 4 * MARGIN                   # ink can run past the advance width; keep a clear margin
+    big = fit_font(chapter["title"], p, round(96 * scale), True, max_w)
+    small = fit_font(title, p, round(44 * scale), False, max_w)
+    cy, gap = h // 2, round(100 * scale)
     for dx, dy in ((4, 4), (2, 2)):   # soft shadow for legibility over bright footage
-        draw_checked(d, (W // 2 + dx, H // 2 - 40 + dy), chapter["title"], big, p, (0, 0, 0, 170), "mm", FRAME)
-        draw_checked(d, (W // 2 + dx, H // 2 + 60 + dy), title, small, p, (0, 0, 0, 170), "mm", FRAME)
-    draw_checked(d, (W // 2, H // 2 - 40), chapter["title"], big, p, (224, 184, 114, 255), "mm", FRAME)
-    draw_checked(d, (W // 2, H // 2 + 60), title, small, p, (200, 210, 220, 255), "mm", FRAME)
+        draw_checked(d, (w // 2 + dx, cy - gap // 2 + dy), chapter["title"], big, p, (0, 0, 0, 170), "mm", frame)
+        draw_checked(d, (w // 2 + dx, cy + gap // 2 + dy), title, small, p, (0, 0, 0, 170), "mm", frame)
+    draw_checked(d, (w // 2, cy - gap // 2), chapter["title"], big, p, (224, 184, 114, 255), "mm", frame)
+    draw_checked(d, (w // 2, cy + gap // 2), title, small, p, (200, 210, 220, 255), "mm", frame)
     im.save(path, format="PNG")
 
 
-LABEL_LEFT, LABEL_BOTTOM, LABEL_TEXT_X, LABEL_TEXT_Y = 60, H - 60, 90, H - 105
-
-
-def render_label(path, text="AI RECONSTRUCTION", p: Profile = None):
+def render_label(path, text="AI RECONSTRUCTION", p: Profile = None, size=(W, H)):
     """Label box sized to the measured text (Nastaliq needs more height than Latin), then frame-checked."""
     p = p or profile("en")
+    w, h = size
     _check_glyphs([text], p)
-    im = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    left, bottom, tx, ty = 60, h - 60, 90, h - 105
+    im = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     d = ImageDraw.Draw(im)
-    f = load_font(p, 36, bold=True)
-    bbox = d.textbbox((LABEL_TEXT_X, LABEL_TEXT_Y), text, font=f, anchor="ls", **text_kwargs(p))
-    box = (LABEL_LEFT, min(H - 120, bbox[1] - 16), max(580, bbox[2] + 30), LABEL_BOTTOM)
-    if box[2] > W - MARGIN or box[1] < MARGIN:
+    f = fit_font(text, p, 36, True, w - tx - 2 * MARGIN)
+    ty = h - 105
+    bbox = d.textbbox((tx, ty), text, font=f, anchor="ls", **text_kwargs(p))
+    box = (left, min(h - 120, bbox[1] - 16), max(580, bbox[2] + 30), bottom)
+    if box[2] > w - MARGIN or box[1] < MARGIN:
         raise GraphicsError(f"label {text[:30]!r} does not fit the frame: box {box}")
     d.rounded_rectangle(box, radius=12, fill=(0, 0, 0, 170))
-    draw_checked(d, (LABEL_TEXT_X, LABEL_TEXT_Y), text, f, p, (255, 255, 255, 255), "ls", box)
+    draw_checked(d, (tx, ty), text, f, p, (255, 255, 255, 255), "ls", box)
     im.save(path, format="PNG")

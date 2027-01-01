@@ -26,7 +26,7 @@ sys.path.insert(0, str(ROOT))
 
 from pipeline import stages as S  # noqa: E402
 from pipeline.layout import layout_for  # noqa: E402
-from pipeline.aspect import ASPECTS, DEFAULT as DEFAULT_ASPECT  # noqa: E402
+from pipeline.aspect import ASPECTS, DEFAULT as DEFAULT_ASPECT, frame_size  # noqa: E402
 from pipeline.errors import GateRequired  # noqa: E402
 from pipeline.resources import preflight  # noqa: E402
 from pipeline.state import Manifest, save_json_atomic  # noqa: E402
@@ -275,6 +275,7 @@ def main(argv=None) -> int:
     cfg["sources"] = settings["sources"]
     cfg["length_minutes"] = settings["length_minutes"]
     cfg["aspect"] = settings["aspect"]
+    cfg["delivery"] = list(frame_size(settings["aspect"]))   # the frame size follows the aspect ratio
     out = Path(args.out) if args.out else default_out()
     bundle, temp, _releases = layout_for(out, cfg["language"] or "en")   # one bundle and archive set per language
 
@@ -294,10 +295,6 @@ def main(argv=None) -> int:
         return 0
 
     if args.command == "dry-run":
-        if settings["aspect"] != DEFAULT_ASPECT:
-            print(f"aspect {settings['aspect']} is recorded, but frames are not laid out for it yet; "
-                  "use 16:9 for now (aspect layout is the next step).")
-            return 2
         return cmd_dry_run(args, cfg, bundle, temp, out, settings)
 
     missing = check_required(cfg)

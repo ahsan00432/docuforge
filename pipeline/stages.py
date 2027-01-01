@@ -26,6 +26,7 @@ from .errors import GateRequired, ValidationError
 from .resources import find_bin
 from .layout import layout_for  # noqa: F401
 from .graphics import load_font, render_label, render_title, require_raqm, shorten_to_fit  # noqa: F401
+from .aspect import frame_size
 from .state import Manifest, mark_status, run_step, save_json_atomic, sha256_of
 
 SR = 48000
@@ -39,7 +40,7 @@ STUB_NOTES = {
     "keyframes": "Procedural gradient frames, not FLUX.2 images. No identity references generated.",
     "video": "Ken-Burns zoompan from the keyframe (the spec's last-resort fallback), not HunyuanVideo. "
              "Identity and prompt-match scores are fixed at 1.0.",
-    "upscale": "Real-ESRGAN upscale skipped. Clips are rendered at 1920x1080 by ffmpeg from 1280x720 keyframes (no AI upscaling).",
+    "upscale": "Real-ESRGAN upscale skipped. Clips are rendered by ffmpeg at the frame size (1920x1080 for 16:9) from keyframes drawn at that size (no AI upscaling).",
     "music": "Generated chord pad, not licensed music. Ambience is generated brown noise.",
     "lufs": "Loudness is RMS-normalised only; LUFS not measured (no pyloudnorm).",
     "text": "Titles and labels are drawn with Raqm shaping and the pinned font for each language; glyph coverage "
@@ -115,7 +116,8 @@ def fade_frames(cfg: dict) -> int:
     return round(cfg["transitions"]["fade_sec"] * timing.FPS)
 
 
-def build_preview(ffmpeg, shots, transitions, fade, clip_paths, audio, out, total, workdir, fps=timing.FPS):
+def build_preview(ffmpeg, shots, transitions, fade, clip_paths, audio, out, total, workdir, fps=timing.FPS,
+                  size=(W, H)):
     """Build preview.mp4 with the transitions, in small ffmpeg runs (each opens at most three inputs).
 
     Parts, in playback order: a body per shot (its frames between transitions) and a transition clip per cut.
@@ -132,8 +134,9 @@ def build_preview(ffmpeg, shots, transitions, fade, clip_paths, audio, out, tota
     n = len(shots)
     cuts = [sh["start"] for sh in shots]
     splits = [timing.transition_split(t["frames"]) for t in transitions]   # (after, before) per cut
+    w, h = size
     enc = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p", "-r", str(fps),
-           "-s", f"{W}x{H}", "-an"]
+           "-s", f"{w}x{h}", "-an"]
 
     def run(cmd):
         subprocess.run(cmd, check=True, capture_output=True, text=True)
@@ -179,7 +182,7 @@ def build_preview(ffmpeg, shots, transitions, fade, clip_paths, audio, out, tota
             b_len = min(2 * T, B["gen_frames"] - b_start)
             graph = (f"[0:v]trim=start_frame={a_start}:end_frame={a_start + a_len},setpts=PTS-STARTPTS,settb=1/{fps}[a];"
                      f"[1:v]trim=start_frame={b_start}:end_frame={b_start + b_len},setpts=PTS-STARTPTS,settb=1/{fps}[b];"
-                     f"color=c=black:s={W}x{H}:r={fps}:d={2 * T / fps:.6f},format=yuv420p,settb=1/{fps}[k];"
+                     f"color=c=black:s={w}x{h}:r={fps}:d={2 * T / fps:.6f},format=yuv420p,settb=1/{fps}[k];"
                      f"[a][k]xfade=transition=fade:duration={before / fps:.6f}:offset=0[d];"
                      f"[d][b]xfade=transition=fade:duration={after / fps:.6f}:offset={before / fps:.6f}[v]")
         if a_len <= 0 or b_len <= 0 or a_start < 0 or b_start < 0:
@@ -320,8 +323,9 @@ def check_chapters(script: dict, cfg: dict):
 
 def check_renderer_settings(cfg: dict):
     """Settings the built-in renderer cannot change are checked, not silently ignored."""
-    if list(cfg["delivery"]) != [W, H]:
-        raise ValidationError(f"config delivery {cfg['delivery']} does not match the renderer's {W}x{H}")
+    want = list(frame_size(cfg.get("aspect", "16:9")))
+    if list(cfg["delivery"]) != want:
+        raise ValidationError(f"config delivery {cfg['delivery']} does not match aspect {cfg.get('aspect', '16:9')} ({want[0]}x{want[1]})")
     if cfg["fps"] != timing.FPS:
         raise ValidationError(f"config fps {cfg['fps']} does not match the timing grid ({timing.FPS} fps)")
     if cfg["tts"]["sample_rate"] != SR:
@@ -339,6 +343,11 @@ def check_renderer_settings(cfg: dict):
 def aspect_of(ctx: Ctx) -> str:
     """Effective aspect ratio: command line / run.py block / config.yaml, default 16:9."""
     return ctx.settings.get("aspect") or ctx.cfg.get("aspect") or "16:9"
+
+
+def size_of(ctx: Ctx):
+    """Frame size (width, height) for the effective aspect ratio."""
+    return frame_size(aspect_of(ctx))
 
 
 def ctx_language(ctx: Ctx) -> str:
@@ -572,18 +581,22 @@ def s04_shots(ctx: Ctx, script: dict, durations: dict):
 
 
 # ---------------------------------------------------------------- stage 5: keyframes
-def render_keyframe(shot, path):
+def render_keyframe(shot, path, size=(W, H)):
+    """Keyframe drawn at the frame size itself, so nothing downstream has to stretch it."""
     rng = np.random.default_rng(shot["seed"])
     base = rng.integers(20, 90, size=3).astype(np.float32)
     top = base + rng.integers(40, 90, size=3)
-    kw, kh = 1280, 720
+    kw, kh = size
     y = np.linspace(0, 1, kh, dtype=np.float32)[:, None, None]
     grad = top[None, None, :] * (1 - y) + base[None, None, :] * y
     img = np.repeat(grad, kw, axis=1)
     img = img + rng.normal(0, 2.5, (kh, kw, 1)).astype(np.float32)   # fine film grain (visual bible)
     im = Image.fromarray(np.clip(img, 0, 255).astype(np.uint8), "RGB")
     d = ImageDraw.Draw(im)
-    d.text((48, 48), f"{shot['id']}  {shot['visual_idea'][:60]}", font=ImageFont.truetype(FONT_R, 32), fill=(240, 230, 200))
+    scale = min(kw, kh) / 1080
+    font = ImageFont.truetype(FONT_R, max(16, round(32 * scale)))
+    text = shorten_to_fit(f"{shot['id']}  {shot['visual_idea'][:60]}", font, kw - 96)
+    d.text((48, 48), text, font=font, fill=(240, 230, 200))
     im.save(path, format="PNG")
 
 
@@ -591,13 +604,22 @@ def s05_keyframes(ctx: Ctx, shots, vb):
     for shot in shots:
         out = ctx.p("media", "keyframes", f"{shot['id']}.png")
         run_step(ctx.manifest, f"s05_keyframe:{shot['id']}", [shot, vb, aspect_of(ctx)], out,
-                 lambda tmp, s=shot: render_keyframe(s, tmp), qa.validate_png,
+                 lambda tmp, s=shot: render_keyframe(s, tmp, size_of(ctx)), qa.validate_png,
                  min_bytes=ctx.cfg["min_bytes"]["png"])
     ctx.flag("keyframes", STUB_NOTES["keyframes"])
 
 
 # ---------------------------------------------------------------- stage 6: video candidates
-def render_candidate(ffmpeg, img, out, n, variant):
+def _native_size(img):
+    with Image.open(img) as im:
+        return im.size
+
+
+def render_candidate(ffmpeg, img, out, n, variant, size=None):
+    """Zoom a keyframe into a clip of the frame size. The source is scaled to cover the frame and cropped,
+    never stretched; a keyframe already at the frame size passes through unchanged."""
+    w, h = size or _native_size(img)
+    sw, sh = round(w * 4 / 3), round(h * 4 / 3)          # zoom headroom: 2560x1440 for 16:9, as before
     if variant == 1:
         z, x = "min(zoom+0.0010,1.25)", "iw/2-(iw/zoom/2)"
     elif variant == 2:
@@ -605,16 +627,19 @@ def render_candidate(ffmpeg, img, out, n, variant):
     else:
         z, x = "min(zoom+0.0005,1.12)", "iw/2-(iw/zoom/2)"
     y = "ih/2-(ih/zoom/2)"
-    vf = f"scale=2560:-2,zoompan=z='{z}':x='{x}':y='{y}':d={n}:s=1920x1080:fps=24,format=yuv420p"
+    vf = (f"scale={sw}:{sh}:force_original_aspect_ratio=increase,crop={sw}:{sh},"
+          f"zoompan=z='{z}':x='{x}':y='{y}':d={n}:s={w}x{h}:fps=24,format=yuv420p")
     cmd = [ffmpeg, "-v", "error", "-y", "-loop", "1", "-i", str(img), "-vf", vf,
            "-frames:v", str(n), "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
            "-pix_fmt", "yuv420p", str(out)]
     subprocess.run(cmd, check=True, capture_output=True, text=True)
 
 
-def render_still(ffmpeg, img, out, n):
+def render_still(ffmpeg, img, out, n, size=None):
+    w, h = size or _native_size(img)
     cmd = [ffmpeg, "-v", "error", "-y", "-loop", "1", "-i", str(img),
-           "-vf", "scale=1920:1080,format=yuv420p,fps=24", "-frames:v", str(n),
+           "-vf", f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},format=yuv420p,fps=24",
+           "-frames:v", str(n),
            "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p", str(out)]
     subprocess.run(cmd, check=True, capture_output=True, text=True)
 
@@ -633,7 +658,7 @@ def _score(c, max_sharp):
 
 
 def _gate_candidate(path, n):
-    if not qa.validate_video(path, expect_frames=n, expect_size=OUT_SIZE):
+    if not qa.validate_video(path, expect_frames=n):
         return {"path": path, "pass": False, "motion": 0.0, "sharp": 0.0, "reason": "failed decode or frame-count gate"}
     motion = qa.motion(path)
     return {"path": path, "pass": motion > 1.0, "motion": motion, "sharp": qa.sharpness(path),
@@ -643,6 +668,7 @@ def _gate_candidate(path, n):
 def _generate_candidates(ctx: Ctx, ffmpeg, shot, kf):
     """Render candidates 1 and 2; if neither passes, try candidate 3; use the still only if all three fail."""
     sid, n = shot["id"], shot["gen_frames"]
+    frame = size_of(ctx)                      # the aspect ratio decides the frame; keyframes match it
     stage = ctx.p("media", "video", "candidates")
     stage.mkdir(parents=True, exist_ok=True)
     cands = []
@@ -652,14 +678,18 @@ def _generate_candidates(ctx: Ctx, ffmpeg, shot, kf):
             break   # the extra candidates are only tried when the first ones all fail
         path = stage / f"{sid}_c{k}.mp4"
         render_candidate(ffmpeg, kf, path, n, k)
-        cands.append(dict(_gate_candidate(path, n), name=f"c{k}"))
+        cand = dict(_gate_candidate(path, n), name=f"c{k}")
+        if cand["pass"] and qa.video_size(path) != frame:
+            cand["pass"] = False
+            cand["reason"] = f"wrong frame size (want {frame[0]}x{frame[1]})"
+        cands.append(cand)
     max_sharp = max([c["sharp"] for c in cands] + [0.0]) or 1.0
     for c in cands:
         c["score"] = _score(c, max_sharp) if c["pass"] else 0.0
     if not any(c["pass"] for c in cands):
         still = stage / f"{sid}_still.mp4"
         render_still(ffmpeg, kf, still, n)
-        if not qa.validate_video(still, expect_frames=n, expect_size=OUT_SIZE):
+        if not qa.validate_video(still, expect_frames=n, expect_size=frame):
             raise ValidationError(f"{sid}: even the still fallback failed")
         cands.append({"name": "still", "path": still, "pass": True, "motion": 0.0, "sharp": 0.0, "score": 0.0,
                       "reason": "fallback: no generated candidate passed"})
@@ -677,8 +707,7 @@ def _choose_winner(ctx: Ctx, sid, cands, want):
     return best["name"], ("fallback still" if best["name"] == "still" else "highest passing score")
 
 
-OUT_SIZE = (1920, 1080)        # timeline size; clips are rendered at this size
-VIDEO_VERSION = "zoompan-v3-1080p"   # bump when the candidate renderer or its scoring changes
+VIDEO_VERSION = "zoompan-v4-aspect"   # bump when the candidate renderer or its scoring changes
 
 
 def _placement_path(ctx: Ctx, sid):
@@ -771,7 +800,7 @@ def s06_video(ctx: Ctx, shots, kf_hashes):
         if reason == "fallback still":
             ctx.flag("video", f"{sid}: no candidate passed; still fallback used (needs review)")
         if not qa.validate_video(ctx.p("media", "video", "selected", f"{sid}.mp4"),
-                                 expect_frames=shot["gen_frames"], expect_size=OUT_SIZE):
+                                 expect_frames=shot["gen_frames"], expect_size=size_of(ctx)):
             raise ValidationError(f"{sid}: selected clip failed validation")
         ctx.manifest.steps[f"s06_select:{sid}"] = {
             "hash": sha256_of(gen_inputs, overrides.get(sid), winner), "status": "done",
@@ -841,12 +870,13 @@ def s07_graphics(ctx: Ctx, script: dict):
         out = ctx.p("media", "graphics", f"title_{ch['id']}.png")
         run_step(ctx.manifest, f"s07_title:{ch['id']}", [ch, title, p.code, p.font_regular, p.font_bold,
                                                          aspect_of(ctx)], out,
-                 lambda tmp, ch=ch: render_title(ch, title, tmp, p), qa.validate_png,
+                 lambda tmp, ch=ch: render_title(ch, title, tmp, p, size_of(ctx)), qa.validate_png,
                  min_bytes=ctx.cfg["min_bytes"]["png"])
     out = ctx.p("media", "graphics", "label_ai_reconstruction.png")
     label = p.label_ai_reconstruction
     run_step(ctx.manifest, "s07_label", [label, "v2", p.code, p.font_bold, aspect_of(ctx)], out,
-             lambda tmp: render_label(tmp, label, p), lambda path: Image.open(path).size == (W, H), min_bytes=1000)
+             lambda tmp: render_label(tmp, label, p, size_of(ctx)),
+             lambda path: Image.open(path).size == size_of(ctx), min_bytes=1000)
     ctx.flag("graphics", STUB_NOTES["text"])
     if p.placeholder:
         ctx.flag("graphics", f"{p.name} text is a placeholder translation; a native speaker must review it")
@@ -941,15 +971,16 @@ def s09_finish(ctx: Ctx, shots, total: int):
     fade = fade_frames(ctx.cfg)
 
     def produce(tmp):
-        build_preview(ffmpeg, shots, trans, fade, clips, master, tmp, total, ctx.temp / "preview_parts")
+        build_preview(ffmpeg, shots, trans, fade, clips, master, tmp, total, ctx.temp / "preview_parts",
+                      size=size_of(ctx))
 
     run_step(ctx.manifest, "s09_finish:preview", finish_inputs(ctx, shots, total), out, produce,
-             lambda p: qa.validate_video(p, expect_frames=total, expect_size=OUT_SIZE),
+             lambda p: qa.validate_video(p, expect_frames=total, expect_size=size_of(ctx)),
              min_bytes=ctx.cfg["min_bytes"]["mp4"])
 
 
 # ---------------------------------------------------------------- stage 10: export
-def build_sequence(bundle, shots, starts, script, durations, total, transitions=(), fade_frames=0):
+def build_sequence(bundle, shots, starts, script, durations, total, transitions=(), fade_frames=0, size=(W, H)):
     """The sequence as xml_export needs it: V1 shots, V2 titles and AI-reconstruction labels,
     A1 narration, A2 ambience, A4 music. Clips that share a file all agree on its length."""
     def p(*parts):
@@ -994,14 +1025,15 @@ def build_sequence(bundle, shots, starts, script, durations, total, transitions=
                           "kind": "fade", "effect": "Dip to Black"})
         xml_trans.append({"track": "V1", "start": total - fade_frames, "end": total, "alignment": "end-black",
                           "kind": "fade", "effect": "Dip to Black"})
-    return {"name": script["title"], "total_frames": total, "transitions": xml_trans,
+    return {"name": script["title"], "total_frames": total, "size": tuple(size), "transitions": xml_trans,
             "video": {"V1": v1, "V2": v2}, "audio": {"A1": a1, "A2": a2, "A4": a4}}
 
 
 def s10_export(ctx: Ctx, shots, starts, script, durations, total):
     lines = script["lines"]
     seq = build_sequence(ctx.bundle, shots, starts, script, durations, total,
-                         transitions=transitions_for(ctx, shots), fade_frames=fade_frames(ctx.cfg))
+                         transitions=transitions_for(ctx, shots), fade_frames=fade_frames(ctx.cfg),
+                         size=size_of(ctx))
     subs = [(starts[ln["id"]], starts[ln["id"]] + round(durations[ln["id"]] * timing.FPS), ln["text"])
             for ln in lines]
 
@@ -1084,21 +1116,22 @@ def _contact_sheet(ctx: Ctx):
     files = sorted((ctx.p("media", "keyframes")).glob("*.png"))
     if not files:
         return
-    cols, tw, th = 4, 320, 180
+    cols, cell = 4, 320                       # each frame is fitted inside a 320x320 cell, never stretched
     rows = (len(files) + cols - 1) // cols
-    sheet = Image.new("RGB", (cols * tw, rows * (th + 24)), (20, 20, 20))
+    sheet = Image.new("RGB", (cols * cell, rows * (cell + 24)), (20, 20, 20))
     d = ImageDraw.Draw(sheet)
     lang = languages.profile(ctx_language(ctx))
     f = load_font(lang, 16)
     for i, p in enumerate(files):
         with Image.open(p) as im:
-            t = im.convert("RGB").resize((tw, th))
-        x, y = (i % cols) * tw, (i // cols) * (th + 24)
-        sheet.paste(t, (x, y))
-        label = shorten_to_fit(p.stem, f, tw - 12)
+            t = im.convert("RGB")
+            t.thumbnail((cell, cell))
+        x, y = (i % cols) * cell, (i // cols) * (cell + 24)
+        sheet.paste(t, (x + (cell - t.width) // 2, y + (cell - t.height) // 2))
+        label = shorten_to_fit(p.stem, f, cell - 12)
         if label != p.stem:
             ctx.flag("contact_sheet", f"label {p.stem} shortened to fit its tile")
-        d.text((x + 6, y + th + 3), label, font=f, fill=(230, 230, 230))
+        d.text((x + 6, y + cell + 3), label, font=f, fill=(230, 230, 230))
     sheet.save(ctx.bundle / "contact_sheet.jpg", format="JPEG", quality=88)
 
 

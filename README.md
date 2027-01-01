@@ -40,7 +40,7 @@ python run.py run                                # real run: needs topic, langua
 
 Settings come from three places, in this order: command line (`--prompt`, `--prompt-file`, `--language en|hi|ur`, `--aspect 16:9|9:16|1:1`), then the block at the top of `run.py` (`PROMPT`, `LANGUAGE`, `SOURCES`, `LENGTH_MINUTES`, `ASPECT`), then `config.yaml`. Empty values do not override. The effective settings and where each came from are printed at startup and recorded in the manifest.
 
-Aspect ratio: `16:9` (1920x1080, the default), `9:16` (1080x1920) and `1:1` (1080x1080). The setting is accepted and recorded, and it is part of the hash of every step that depends on the frame size. Until frame layout for the other ratios is built, a dry run with `9:16` or `1:1` stops with a message.
+Aspect ratio: `16:9` (1920x1080, the default), `9:16` (1080x1920) and `1:1` (1080x1080). The frame size follows the ratio everywhere: keyframes are drawn at the frame size, clips are cropped to fill it (never stretched), and titles, labels, the contact sheet, the preview and the timeline's sequence size use the same size. The setting is part of the hash of every step that depends on the frame size, so changing it re-renders those steps.
 
 Exit codes: 0 done, 2 configuration, environment or incomplete-bundle problem, 3 waiting at a human gate.
 
