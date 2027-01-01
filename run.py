@@ -30,6 +30,7 @@ from pipeline.aspect import ASPECTS, DEFAULT as DEFAULT_ASPECT, frame_size  # no
 from pipeline.errors import GateRequired  # noqa: E402
 from pipeline.resources import preflight  # noqa: E402
 from pipeline.state import Manifest, save_json_atomic  # noqa: E402
+from pipeline import restore as R  # noqa: E402
 
 # ===== EDIT HERE =====
 PROMPT = ""            # documentary idea, may be multi-line
@@ -37,6 +38,8 @@ LANGUAGE = None        # "en" | "hi" | "ur"
 SOURCES = []           # files or URLs
 LENGTH_MINUTES = None
 ASPECT = None         # "16:9" | "9:16" | "1:1"; empty = use config.yaml (default 16:9)
+RESTORE_FROM = None   # optional: folder holding a previous out/ (e.g. an attached Kaggle output); searched first
+MAX_HOURS = 11.0      # stop safely before the session limit (Kaggle GPU sessions end at 12 h)
 # =====================
 # Precedence: command line (--prompt, --prompt-file, --language) > the block above > config.yaml.
 # Empty values ("", None, []) do not override the next level down.
@@ -240,6 +243,23 @@ def cmd_dry_run(args, cfg, bundle, temp, out, settings) -> int:
     return 0
 
 
+def restore_previous_output(out: Path, settings: dict, log, roots=None):
+    """Copy a matching saved out/ into `out` before anything runs. RESTORE_FROM first, then /kaggle/input."""
+    if roots is None:
+        roots = []
+        if os.environ.get("RESTORE_FROM") or RESTORE_FROM:
+            roots.append(Path(os.environ.get("RESTORE_FROM") or RESTORE_FROM))
+        roots.append(Path("/kaggle/input"))
+    src_out, _bundle = R.find_restore_source(roots, R.project_fields(settings), log=log)
+    if src_out is None:
+        log("restore: no saved output for this project; starting fresh")
+        return None
+    stats = R.copy_without_overwrite(src_out, out, log=log)
+    log(f"restore: from {src_out}: copied {stats['copied']}, kept newer {stats['kept_newer']}, "
+        f"already same {stats['same']}, skipped {stats['skipped']}")
+    return stats
+
+
 def build_parser():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("command", choices=["preflight", "dry-run", "run", "resume", "export", "package", "approve"])
@@ -277,7 +297,13 @@ def main(argv=None) -> int:
     cfg["aspect"] = settings["aspect"]
     cfg["delivery"] = list(frame_size(settings["aspect"]))   # the frame size follows the aspect ratio
     out = Path(args.out) if args.out else default_out()
+    restore_lines = []
+    if args.command in ("dry-run", "run", "resume"):
+        restore_previous_output(out, settings, restore_lines.append)
     bundle, temp, _releases = layout_for(out, cfg["language"] or "en")   # one bundle and archive set per language
+    for line in restore_lines:                                          # restore messages go to the run log too
+        print(line)
+        make_logger(bundle)(line)
 
     if args.command == "approve":
         return cmd_approve(args, cfg, bundle, temp)

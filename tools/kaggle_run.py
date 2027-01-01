@@ -12,6 +12,7 @@ ASPECT = "16:9"                # 16:9 | 9:16 | 1:1
 GEN_RES = "360p"               # 360p | 480p  (generated footage; recorded in the run log)
 REPO_URL = "https://github.com/ahsan00432/docuforge.git"
 BRANCH = "main"
+RESTORE_FROM = ""              # optional: path to an attached previous output (its out/ folder); searched first
 # -----------------------------------------------------
 
 import hashlib
@@ -261,7 +262,10 @@ def run_pipeline(py: str, repo: Path, prompt: str, language: str, aspect: str, o
     cmd = [py, str(repo / "run.py"), "run", "--prompt-file", str(prompt_file),
            "--language", language, "--aspect", aspect, "--out", str(out)]
     log("running: run.py run --language " + language + " --aspect " + aspect)
-    return subprocess.run(cmd, cwd=str(repo)).returncode
+    env = dict(os.environ)
+    if RESTORE_FROM:
+        env["RESTORE_FROM"] = RESTORE_FROM          # run.py searches this first, then /kaggle/input
+    return subprocess.run(cmd, cwd=str(repo), env=env).returncode
 
 
 def main() -> int:
