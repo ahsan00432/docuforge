@@ -164,3 +164,19 @@ def test_the_prompt_asks_for_spoken_narration_the_structure_and_the_lengths():
     for word in ("spoken", "hook", "context", "transition", "why", "ending", "is_framing", "8", "18"):
         assert word in prompt, word
     assert "not copy" in prompt.lower() or "do not copy" in prompt.lower()
+
+
+# ---- the approval view: each line beside its sources
+
+def test_the_review_shows_each_line_beside_its_sources_and_flags():
+    s = good_script()
+    s["lines"][1]["flags"] = llm.copy_flags(s["lines"][1], CLAIMS)
+    s["lines"][1]["text"] = "A water pump moves water from a low place to a high place."
+    s["lines"][1]["flags"] = llm.copy_flags(s["lines"][1], CLAIMS)
+    text = llm.review_table(s, CLAIMS)
+    assert "L02" in text and "A water pump moves water from a low place to a high place." in text
+    assert "C001" in text and "notes.txt" in text and "line 1" in text
+    assert "COPIES C001" in text                       # the flag is visible at the gate
+    assert "framing, no source" in text                # framing lines say why they have no source
+    assert "L06" in text and "https://example.org/pumps" in text and "p. 2" in text
+    assert text.index("L01") < text.index("L07")       # in script order

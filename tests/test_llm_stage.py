@@ -130,3 +130,15 @@ def test_a_dropped_scene_is_flagged_in_the_run_not_silent(tmp_path):
     assert [ln["id"] for ln in out["lines"]] == ["L01", "L02", "L03", "L04"]
     assert out["lines"][1]["scene"] is None
     assert any(stage == "script" and "L02" in msg and "scene" in msg for stage, msg in ctx.flags)
+
+
+def test_the_gate_reviews_a_script_review_file_beside_the_sources(tmp_path):
+    """The reviewer sees each line beside its sources; the gate digests that file, so a change voids approval."""
+    cfg_chapters = yaml.safe_load((ROOT / "config.yaml").read_text(encoding="utf-8"))["chapters"]
+    answer = json.dumps(_good_script(cfg_chapters))
+    ctx = _ctx(tmp_path, dry_run=False, factory=lambda m, d, log=print: FakeEngine([answer], []))
+    S.s02_script(ctx, CLAIMS)
+    review = (ctx.bundle / "docs" / "script_review.md").read_text(encoding="utf-8")
+    assert "L03" in review and "Henry Ross" in review and "notes.txt" in review and "line 2" in review
+    assert "COPIES C001" in review                          # L02 copies its claim: flagged at the gate
+    assert ("docs", "script_review.md") in S.REVIEW_FILES["facts_and_script"]

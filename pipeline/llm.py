@@ -332,3 +332,29 @@ def unload_llm(engine) -> None:
         torch.cuda.empty_cache()
     except Exception:
         pass
+
+
+def review_table(script: dict, claims: dict) -> str:
+    """The approval view: each line with its role, its text, and the sources it cites (id, source, location,
+    quote). Framing lines say they need no source. Copy flags are shown as COPIES <claim id>."""
+    out = [f"# Script review: {script.get('title', '')}".rstrip(), "",
+           "Each line beside the sources it cites. Framing lines add no facts and cite nothing.", ""]
+    for ln in script.get("lines") or []:
+        role = ln.get("role", "?")
+        out.append(f"## {ln.get('id', '?')} · {role} · chapter {ln.get('chapter', '?')}")
+        out.append(f"> {ln.get('text', '')}")
+        if ln.get("is_framing"):
+            out.append("- Sources: framing, no source needed")
+        elif ln.get("claim_ids"):
+            for cid in ln["claim_ids"]:
+                c = claims.get(cid, {})
+                out.append(f"- Source {cid}: {c.get('source', '?')}, {c.get('location', '') or 'no location'}; "
+                           f"\"{c.get('quote') or c.get('claim', '')}\"")
+        else:
+            out.append("- Sources: none (reconstruction, shown as such to the viewer)")
+        for f in ln.get("flags") or []:
+            if f.get("kind") == "copies_source":
+                out.append(f"- FLAG: COPIES {f['claim_id']} (longest run {f['longest_run']} words; "
+                           f"match {f['match']})")
+        out.append("")
+    return "\n".join(out)

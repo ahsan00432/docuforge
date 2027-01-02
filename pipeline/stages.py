@@ -264,7 +264,7 @@ def build_preview(ffmpeg, shots, transitions, fade, clip_paths, audio, out, tota
 GATE_NAMES = ("facts_and_script", "visual_bible", "candidates")
 
 REVIEW_FILES = {
-    "facts_and_script": [("docs", "claims.json"), ("docs", "script.json")],
+    "facts_and_script": [("docs", "claims.json"), ("docs", "script.json"), ("docs", "script_review.md")],
     "visual_bible": [("docs", "visual_bible.json"), ("docs", "script.json")],
 }
 
@@ -480,6 +480,14 @@ def s02_script(ctx: Ctx, claims: dict):
              [script, sorted(claims), ctx.settings.get("prompt", ""), ctx.settings.get("language")],
              ctx.p("docs", "script.json"),
              lambda tmp: save_json_atomic(tmp, script), qa.validate_json, min_bytes=2)
+    from . import llm
+    review = ctx.p("docs", "script_review.md")
+    review.parent.mkdir(parents=True, exist_ok=True)
+    review.write_text(llm.review_table(script, claims), encoding="utf-8")
+    for ln in script["lines"]:
+        for f in ln.get("flags") or []:
+            if f.get("kind") == "copies_source":
+                ctx.flag("script", f"{ln['id']} copies {f['claim_id']} almost word for word; see script_review.md")
     return script
 
 
