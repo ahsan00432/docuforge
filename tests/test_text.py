@@ -97,3 +97,34 @@ def test_a_word_longer_than_the_limit_is_an_error_but_marks_do_not_count():
     with pytest.raises(ValidationError):
         X.wrap_cues([(0, 10, "क" * 43)])
     assert X.wrap_cues([(0, 10, "क" + "\u093F" * 50)])   # 51 code points, 1 visible character
+
+
+# --- speech check: British and American spellings of the same word compare equal (English only) ---
+
+@pytest.mark.parametrize("uk,us", [
+    ("colour", "color"), ("colours", "colors"), ("favourite", "favorite"), ("honourable", "honorable"),
+    ("neighbourhood", "neighborhood"), ("behaviour", "behavior"), ("centre", "center"), ("metres", "meters"),
+    ("theatre", "theater"), ("defence", "defense"), ("analyse", "analyze"), ("organised", "organized"),
+    ("realise", "realize"), ("recognising", "recognizing"), ("optimisation", "optimization"),
+    ("travelled", "traveled"), ("modelling", "modeling"), ("catalogue", "catalog"), ("programme", "program"),
+    ("grey", "gray"), ("tyre", "tire"), ("aluminium", "aluminum"), ("cheque", "check"), ("ageing", "aging"),
+    ("judgement", "judgment"), ("enrolled", "enrolled"), ("fulfilled", "fulfilled"), ("sulphur", "sulfur"),
+])
+def test_british_and_american_spellings_are_the_same_word(uk, us):
+    assert T.tokens(uk, "en") == T.tokens(us, "en") == [us]
+
+
+def test_a_british_narration_with_american_reference_has_no_word_errors():
+    ref = qa.words_for_compare("The colour of the centre is grey.", "en")
+    hyp = qa.words_for_compare("the color of the center is gray", "en")
+    assert qa.word_errors(ref, hyp) == 0
+
+
+def test_words_that_only_look_british_are_not_changed():
+    for w in ["rise", "otherwise", "premise", "exercise", "advise", "promise", "enterprise", "precise", "wise"]:
+        assert T.tokens(w, "en") == [w]
+
+
+def test_the_spelling_map_is_only_for_english():
+    assert T.tokens("colour", "hi") == ["colour"]
+    assert T.tokens("colour", "ur") == ["colour"]
