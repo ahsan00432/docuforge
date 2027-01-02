@@ -41,7 +41,11 @@ VALID_LANG = ("en", "hi", "ur")
 VALID_ASPECT = ("16:9", "9:16", "1:1")
 SECRET_NAMES = ("HF_TOKEN",)
 ENV_STATE_NAME = ".docuforge_env.json"
-KEY_IMPORTS = ("numpy", "PIL", "scipy", "soundfile", "cv2", "yaml", "psutil", "pytest", "static_ffmpeg")
+KEY_IMPORTS = ("numpy", "PIL", "scipy", "soundfile", "cv2", "yaml", "psutil", "pytest", "static_ffmpeg",
+               "spacy", "en_core_web_sm")
+# spaCy's English model, pinned; installed into the venv with uv (the venv has no pip)
+SPACY_MODEL_WHEEL = ("https://github.com/explosion/spacy-models/releases/download/"
+                     "en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl")
 
 
 def log(msg: str) -> None:
@@ -103,6 +107,11 @@ def ensure_repo(url: str, branch: str, dest: Path) -> str:
                           capture_output=True, text=True, check=True).stdout.strip()
 
 
+def uv_env() -> dict:
+    """The environment for uv calls: everything except UV_SYSTEM_PYTHON (it would point uv at the host Python)."""
+    return {k: v for k, v in os.environ.items() if k != "UV_SYSTEM_PYTHON"}
+
+
 def uv_command() -> list:
     """The uv tool (installs Python 3.12 venvs and pip packages quickly). Installed with pip if missing."""
     found = shutil.which("uv")
@@ -118,7 +127,7 @@ def make_venv(venv: Path) -> None:
     if (venv / "bin" / "python").exists():
         return
     venv.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run([*uv_command(), "venv", "--python", PY_TARGET, str(venv)], check=True)
+    subprocess.run([*uv_command(), "venv", "--python", PY_TARGET, str(venv)], check=True, env=uv_env())
 
 
 def short_version(version: str) -> str:
@@ -133,7 +142,7 @@ def gpu_library_dirs(venv) -> list:
 
 def run_env(venv) -> dict:
     """The environment for a venv's Python: its NVIDIA libraries first on LD_LIBRARY_PATH."""
-    env = dict(os.environ)
+    env = uv_env()
     old = env.get("LD_LIBRARY_PATH", "")
     env["LD_LIBRARY_PATH"] = ":".join(gpu_library_dirs(venv) + ([old] if old else []))
     return env
@@ -149,6 +158,7 @@ def env_fingerprint(repo: Path, py_version: str) -> str:
     gpu = Path(repo) / "requirements-gpu.txt"
     if gpu.exists():
         req += b"\n--requirements-gpu--\n" + gpu.read_bytes()
+    req += b"\n--spacy-model--\n" + SPACY_MODEL_WHEEL.encode("utf-8")
     return hashlib.sha256(short_version(py_version).encode("utf-8") + b"\0" + req).hexdigest()
 
 
@@ -236,6 +246,7 @@ def prepare_venv(repo: Path, venv: Path, log=log):
     make_venv(venv)
     py = venv_python(venv)
     install_requirements(py, repo)
+    install_spacy_model(py)
     log(f"torch: {torch_report(py)}")
     write_env_state(venv, repo, py)
     log("rebuilt .venv and installed requirements")
@@ -280,7 +291,13 @@ def install_requirements(py: str, repo: Path) -> None:
     cmd = [*uv_command(), "pip", "install", "--python", py]
     for f in files:
         cmd += ["-r", str(f)]
-    subprocess.run(cmd, check=True)
+    subprocess.run(cmd, check=True, env=uv_env())
+
+
+def install_spacy_model(py: str) -> None:
+    """The pinned en_core_web_sm wheel into the venv (uv, no pip, no UV_SYSTEM_PYTHON)."""
+    log("installing spaCy English model " + SPACY_MODEL_WHEEL.rsplit("/", 1)[-1] + " with uv into the venv")
+    subprocess.run([*uv_command(), "pip", "install", "--python", py, SPACY_MODEL_WHEEL], check=True, env=uv_env())
 
 
 def resume_model_downloads(models_dir: Path = None, log=log) -> dict:

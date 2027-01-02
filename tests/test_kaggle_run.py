@@ -147,13 +147,14 @@ def test_prepare_venv_skips_pip_install_on_reuse_and_rebuilds_on_failure(tmp_pat
     calls = []
     monkeypatch.setattr(K, "KEY_IMPORTS", ("numpy", "PIL", "yaml"))
     monkeypatch.setattr(K, "install_requirements", lambda *a, **kw: calls.append("install"))
+    monkeypatch.setattr(K, "install_spacy_model", lambda *a, **kw: calls.append("spacy"))
     monkeypatch.setattr(K, "make_venv", lambda *a: calls.append("make"))
     monkeypatch.setattr(K, "rebuild_venv", lambda *a: calls.append("rebuild"))
 
     py, status, reason = K.prepare_venv(repo, venv, log=lambda m: calls.append("log:" + m))
     assert status == "reused"
     assert calls == ["log:" + reason] or all(c.startswith("log:") for c in calls)
-    assert "install" not in calls and "make" not in calls and "rebuild" not in calls
+    assert "install" not in calls and "make" not in calls and "rebuild" not in calls and "spacy" not in calls
     assert K.python_version(py) == K.python_version(sys.executable)
 
     (repo / "requirements.txt").write_text("numpy==9.9.9\n", encoding="utf-8")
@@ -368,3 +369,68 @@ def test_gpu_check_mode_runs_the_smoke_check_in_the_venv_and_needs_no_prompt(tmp
     monkeypatch.setattr(K.subprocess, "run", lambda cmd, **kw: seen.append(cmd) or SimpleNamespace(returncode=0))
     K.run_gpu_check("/v/bin/python", tmp_path)
     assert seen[0][0] == "/v/bin/python" and seen[0][1].endswith("tools/gpu_smoke.py")
+
+
+# --- fix (Kaggle setup): spaCy English model installed into the venv with uv; UV_SYSTEM_PYTHON removed ---
+
+def test_spacy_model_is_pinned_to_the_3_8_0_wheel():
+    assert K.SPACY_MODEL_WHEEL == ("https://github.com/explosion/spacy-models/releases/download/"
+                                   "en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl")
+
+
+def test_spacy_itself_is_pinned_in_requirements_to_a_3_8_release():
+    text = (ROOT / "requirements.txt").read_text(encoding="utf-8")
+    assert "spacy==3.8.7" in text.splitlines()
+
+
+def test_spacy_model_is_installed_into_the_venv_with_uv(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(K, "uv_command", lambda: ["uv"])
+    monkeypatch.setattr(K.subprocess, "run", lambda cmd, **kw: calls.append((cmd, kw)) or SimpleNamespace(returncode=0))
+    K.install_spacy_model("/venv/bin/python")
+    cmd, kw = calls[0]
+    assert cmd == ["uv", "pip", "install", "--python", "/venv/bin/python", K.SPACY_MODEL_WHEEL]
+    assert "UV_SYSTEM_PYTHON" not in kw["env"]
+
+
+def test_uv_calls_never_see_uv_system_python(monkeypatch):
+    monkeypatch.setenv("UV_SYSTEM_PYTHON", "1")
+    assert "UV_SYSTEM_PYTHON" not in K.uv_env()
+    assert K.uv_env()["PATH"] == os.environ["PATH"]          # everything else is kept
+    monkeypatch.setenv("LD_LIBRARY_PATH", "/x")
+    assert "UV_SYSTEM_PYTHON" not in K.run_env(Path("/nonexistent"))
+
+
+def test_the_venv_is_built_and_uv_installs_run_without_uv_system_python(tmp_path, monkeypatch):
+    monkeypatch.setenv("UV_SYSTEM_PYTHON", "1")
+    envs = []
+    monkeypatch.setattr(K, "uv_command", lambda: ["uv"])
+    monkeypatch.setattr(K.subprocess, "run", lambda cmd, **kw: envs.append(kw.get("env")) or SimpleNamespace(returncode=0))
+    K.make_venv(tmp_path / "temp" / ".venv")
+    assert envs and all(e is not None and "UV_SYSTEM_PYTHON" not in e for e in envs)
+
+
+def test_prepare_venv_installs_the_spacy_model_after_the_requirements(tmp_path, monkeypatch):
+    repo = _fake_repo(tmp_path)
+    order = []
+    venv = tmp_path / "temp" / ".venv"
+    monkeypatch.setattr(K, "venv_usable", lambda v, r: (False, "test"))
+    monkeypatch.setattr(K, "rebuild_venv", lambda v: order.append("rebuild"))
+    monkeypatch.setattr(K, "make_venv", lambda v: order.append("make"))
+    monkeypatch.setattr(K, "install_requirements", lambda py, r: order.append("requirements"))
+    monkeypatch.setattr(K, "install_spacy_model", lambda py: order.append("spacy-model"))
+    monkeypatch.setattr(K, "torch_report", lambda py: {"version": "test"})
+    monkeypatch.setattr(K, "write_env_state", lambda v, r, py: order.append("state"))
+    K.prepare_venv(repo, venv, log=lambda *_: None)
+    assert order == ["rebuild", "make", "requirements", "spacy-model", "state"]
+
+
+def test_a_reused_venv_must_have_spacy_and_its_model(tmp_path):
+    assert "spacy" in K.KEY_IMPORTS and "en_core_web_sm" in K.KEY_IMPORTS
+
+
+def test_the_saved_fingerprint_changes_when_the_spacy_model_changes(tmp_path, monkeypatch):
+    repo = _fake_repo(tmp_path)
+    before = K.env_fingerprint(repo, "3.12.3")
+    monkeypatch.setattr(K, "SPACY_MODEL_WHEEL", K.SPACY_MODEL_WHEEL + "?v2")
+    assert K.env_fingerprint(repo, "3.12.3") != before
