@@ -82,6 +82,25 @@ def fake_kokoro(monkeypatch, tmp_path):
     module = SimpleNamespace(KModel=make_model, KPipeline=make_pipe)
     monkeypatch.setattr(tts, "fetch_model", fake_fetch)
     monkeypatch.setattr(tts, "_import_kokoro", lambda: module)
+    # The speech check (item 7) is faked as well, so these tests need no Whisper package or GPU.
+    from pipeline import asr
+
+    class FakeWhisper:
+        def __init__(self, path, device="cpu", compute_type="int8", **kw):
+            self.device, self.compute_type = device, compute_type
+
+        def transcribe(self, audio, language=None, **kw):
+            seg = SimpleNamespace(text=" Every night, a light turns on the water.")
+            return iter([seg]), None
+
+    def fake_asr_fetch(spec, models_dir, **kw):
+        (Path(models_dir) / spec.name).mkdir(parents=True, exist_ok=True)
+        return {"name": spec.name}
+
+    monkeypatch.setattr(asr, "fetch_model", fake_asr_fetch)
+    monkeypatch.setattr(asr, "_import_faster_whisper", lambda: SimpleNamespace(WhisperModel=FakeWhisper))
+    monkeypatch.setattr(asr, "cuda_available", lambda: True)
+    monkeypatch.setattr(asr, "fp16_ok", lambda: True)
     rec.models_dir = mdir
     return rec
 
@@ -140,14 +159,12 @@ def test_a_real_english_run_uses_kokoro_and_records_it(tmp_path, fake_kokoro):
     assert fake_kokoro.fetched, "the model must come through model_fetch"
 
 
-def test_the_kokoro_speech_check_is_labelled_as_the_stub_recognizer(tmp_path, fake_kokoro):
-    """Until the faster-whisper check lands (item 7), a real English run says so instead of hiding it."""
+def test_the_speech_check_is_whisper_not_the_stub(tmp_path, fake_kokoro):
+    """Item 7: the real English run checks each take with faster-whisper (its fake here), never the stub."""
     ctx = _ctx(tmp_path / "en", "en", dry_run=False, models_dir=fake_kokoro.models_dir)
     S.s03_narration(ctx, SCRIPT)
-    text = " ".join(msg for _, msg in ctx.flags)
-    assert "stub recognizer" in text
     record = (tmp_path / "en" / "docs" / "narration_takes" / "L01.json").read_text(encoding="utf-8")
-    assert '"asr": "stub"' in record
+    assert "faster-whisper large-v3-turbo" in record and '"asr": "stub"' not in record
 
 
 def test_a_failed_download_stops_the_real_run_with_a_clear_error(tmp_path, monkeypatch):

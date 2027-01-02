@@ -64,6 +64,7 @@ class Ctx:
     recordings_dir: Path = None                    # user recordings: <dir>/<lang>/<line_id>.wav (section 5)
     models_dir: Path = None                        # model files (model_fetch); default: model_fetch.default_models_dir()
     tts_factory: object = None                     # test seam: f(models_dir, device, log) -> engine; default Kokoro
+    asr_factory: object = None                     # test seam: f(models_dir, language, log) -> engine; default Whisper
 
     def p(self, *parts) -> Path:
         return self.bundle.joinpath(*parts)
@@ -599,23 +600,30 @@ def _device_for_tts() -> str:
 
 
 def _kokoro_take(ctx: Ctx, line_id, speech, idx, tts, seed_base, lang_code, keep):
-    """A real English take: Kokoro makes every attempt while it is loaded, then it is unloaded. The speech check
-    is the stub recognizer until faster-whisper is wired in (item 7); the take record says so."""
+    """A real English take, in two phases so that one heavy model is on the GPU at a time: Kokoro makes every
+    attempt and is unloaded; then faster-whisper (large-v3-turbo) checks each attempt and is unloaded."""
+    from . import asr as engines_asr
     from . import tts as engines_tts
     from .gpu import GpuError, HeavyModels
     factory = ctx.tts_factory or engines_tts.load_kokoro
+    asr_make = ctx.asr_factory or engines_asr.load_whisper
     models_dir = ctx.models_dir or M.default_models_dir()
     device = _device_for_tts()
+    heavy = HeavyModels()
     try:
-        heavy = HeavyModels()
         with heavy.use("kokoro", load=lambda: factory(models_dir, device, ctx.log),
                        unload=engines_tts.unload_engine) as eng:
             takes = [eng.synth(speech, speed=engines_tts.attempt_speed(a)) for a in range(1, tts["max_attempts"] + 1)]
-    except (M.FetchError, engines_tts.EngineError, GpuError) as e:
-        raise ValidationError(f"Kokoro could not be loaded or used: {e}") from e
-    wav, take = best_take(line_id, speech, idx, tts, seed_base, lang_code, keep=keep,
-                          synth=lambda text, seed, attempt: takes[attempt - 1])
-    take["asr"] = "stub"
+        with heavy.use("whisper", load=lambda: asr_make(models_dir, lang_code, log=ctx.log),
+                       unload=engines_asr.unload_whisper) as recognizer:
+            wav, take = best_take(line_id, speech, idx, tts, seed_base, lang_code, keep=keep,
+                                  synth=lambda text, seed, attempt: takes[attempt - 1],
+                                  recognize=lambda wav_, attempt, lid: engines_asr.transcribe_words(
+                                      recognizer, wav_, lang_code))
+            take["asr"] = recognizer.label
+            take["asr_warnings"] = list(recognizer.warnings)
+    except (M.FetchError, engines_tts.EngineError, engines_asr.AsrError, GpuError) as e:
+        raise ValidationError(f"Kokoro or Whisper could not be loaded or used: {e}") from e
     return wav, take
 
 
@@ -644,6 +652,8 @@ def s03_narration(ctx: Ctx, script: dict):
                 kept = []
                 wav, take = _kokoro_take(ctx, ln["id"], speech, idx, tts, seed_base, lang.code, kept)
                 take["source"] = "kokoro"
+                for w in take.get("asr_warnings", []):
+                    ctx.flag("narration", f"{ln['id']}: {w}")
                 takes_alternates(ctx, ln["id"], kept, take)
             else:
                 kept = []
@@ -666,8 +676,7 @@ def s03_narration(ctx: Ctx, script: dict):
     if used_stub:
         ctx.flag("narration", f"{lang.name} narration is a silent stub in this dry run; planned engine: {lang.tts_note}")
     if used_kokoro:
-        ctx.flag("narration", "Kokoro made the narration; the speech check uses the stub recognizer until "
-                              "faster-whisper is wired in (item 7)")
+        ctx.flag("narration", "Kokoro made the narration; faster-whisper large-v3-turbo checks each take")
     durations, report = {}, {}
     for ln in script["lines"]:
         info = sf.info(ctx.p("media", "audio", "narration", f"{ln['id']}.wav"))
