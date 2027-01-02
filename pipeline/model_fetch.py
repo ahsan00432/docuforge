@@ -117,10 +117,32 @@ def default_models_dir() -> Path:
     folder in the repository (.cache is never committed). Never the output folder."""
     env = os.environ.get("DOCUFORGE_MODELS", "").strip()
     if env:
-        return Path(env)
+        return safe_models_dir(Path(env))
     if Path("/kaggle/temp").exists():
         return DEFAULT_MODELS_DIR
     return Path(__file__).resolve().parents[1] / ".cache" / "models"
+
+
+KAGGLE_OUTPUT = Path("/kaggle/working")
+
+
+def safe_models_dir(path, output_dir=KAGGLE_OUTPUT) -> Path:
+    """Refuse a models folder inside the output folder (/kaggle/working has a 20 GB limit and is saved).
+    Paths are resolved first, so '..' and symlinks cannot get around the check."""
+    p = Path(path)
+    resolved = p.resolve()
+    out = Path(output_dir).resolve()
+    if resolved == out or out in resolved.parents:
+        raise FetchError(f"models must not go in the output folder ({out}); use /kaggle/temp/models. "
+                         f"Got {resolved}")
+    return p
+
+
+def preflight_disk(models_dir, specs) -> None:
+    """Check disk once for the whole run, before the first download: the sum of the repo sizes of every
+    model in specs (minus nothing; a conservative check). Specs without a measured size are not counted."""
+    need = sum(s.repo_total_bytes or 0 for s in specs)
+    check_disk(Path(models_dir), need)
 
 
 def spec_by_name(name: str) -> ModelSpec:

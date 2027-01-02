@@ -344,3 +344,36 @@ def test_hf_token_is_not_sent_to_the_host_a_redirect_points_to(tmp_path, monkeyp
     finally:
         target_srv.shutdown()
         origin_srv.shutdown()
+
+
+# Item 5 (request 3): real runs download to /kaggle/temp/models, never under /kaggle/working (20 GB limit);
+# disk is checked for the whole run before the first download.
+
+def test_a_real_run_never_puts_models_under_kaggle_working(monkeypatch):
+    monkeypatch.setenv("DOCUFORGE_MODELS", "/kaggle/working/models")
+    with pytest.raises(M.FetchError, match="kaggle/working"):
+        M.default_models_dir()
+
+
+def test_a_models_dir_inside_the_output_folder_is_refused(tmp_path):
+    out = tmp_path / "working"
+    with pytest.raises(M.FetchError, match="output"):
+        M.safe_models_dir(out / "models", output_dir=out)
+    assert M.safe_models_dir(tmp_path / "temp" / "models", output_dir=out) == tmp_path / "temp" / "models"
+
+
+def test_the_kaggle_default_is_the_temp_folder(monkeypatch):
+    monkeypatch.delenv("DOCUFORGE_MODELS", raising=False)
+    monkeypatch.setattr(M.Path, "exists", lambda self: str(self) == "/kaggle/temp")
+    assert str(M.default_models_dir()) == "/kaggle/temp/models"
+
+
+def test_the_disk_preflight_counts_every_model_before_any_download(tmp_path, monkeypatch):
+    specs = [M.ModelSpec(name="a", stage="x", repo="r", revision="a" * 40, license="mit", files=(),
+                         repo_total_bytes=6 * 2**30),
+             M.ModelSpec(name="b", stage="x", repo="r", revision="b" * 40, license="mit", files=(),
+                         repo_total_bytes=4 * 2**30)]
+    seen = {}
+    monkeypatch.setattr(M, "check_disk", lambda target, need, margin=1.10: seen.update(need=need, target=target))
+    M.preflight_disk(tmp_path / "models", specs)
+    assert seen["need"] == 10 * 2**30 and seen["target"] == tmp_path / "models"
