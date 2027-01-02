@@ -502,6 +502,8 @@ def _script_from_llm(ctx: Ctx, claims: dict) -> dict:
                              _attempt_log(ctx, engine, attempts_cfg, getattr(e, "attempts", [])))
             raise
     save_json_atomic(ctx.p("docs", "script_attempts.json"), _attempt_log(ctx, engine, attempts_cfg, attempts))
+    for dropped in attempts[-1].get("dropped_scenes") or []:
+        ctx.flag("script", f"{dropped['id']}: scene dropped ({dropped['reason']}); the narration was kept")
     return script
 
 

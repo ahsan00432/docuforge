@@ -91,10 +91,26 @@ def test_a_line_citing_an_unknown_claim_is_rejected():
     assert any("C999" in r for r in reasons)
 
 
-def test_a_bad_scene_spec_is_rejected_with_the_engine_reason():
+def test_an_invalid_scene_does_not_reject_the_narration_line():
+    """Changed by request (Kaggle): a bad scene is dropped and flagged; the narration stays."""
     bad = dict(GOOD_SCENE, idea="")
-    reasons = llm.support_problems(_line("L01", "A water pump moves water.", scene=bad), CLAIMS, "en")
+    assert llm.support_problems(_line("L01", "A water pump moves water.", scene=bad), CLAIMS, "en") == []
+
+
+def test_a_bad_scene_is_reported_by_scene_problems_with_the_engine_reason():
+    bad = dict(GOOD_SCENE, idea="")
+    reasons = llm.scene_problems(_line("L01", "A water pump moves water.", scene=bad))
     assert any("idea" in r for r in reasons)
+    assert llm.scene_problems(_line("L01", "A water pump moves water.", scene=GOOD_SCENE)) == []
+    assert llm.scene_problems(_line("L01", "A water pump moves water.", scene=None)) == []
+
+
+def test_a_scene_without_a_kind_is_dropped_not_fatal():
+    """The Kaggle failure: every scene said 'unknown kind None'. Such a scene is dropped with its reason."""
+    no_kind = {"idea": "Water moves from the well to the tank.", "stages": ["Well", "Pump", "Tank"]}
+    line = _line("L01", "A water pump moves water from a low place to a high place.", scene=no_kind)
+    assert llm.support_problems(line, CLAIMS, "en") == []
+    assert any("kind" in r for r in llm.scene_problems(line))
 
 
 def test_a_hindi_line_is_checked_for_numbers_only():
@@ -113,6 +129,30 @@ def test_the_prompt_has_the_idea_the_language_every_claim_and_the_rules():
     assert "C001" in prompt and "C002" in prompt and "Henry Ross" in prompt
     assert "Use only these claims" in prompt
     assert "is_reconstruction" in prompt and "scene" in prompt
+
+
+EXAMPLES = [
+    {"kind": "flow", "idea": "Water moves from the well to the tank.", "stages": ["Well", "Pump", "Tank"]},
+    {"kind": "cycle", "idea": "The impeller spins water around again.", "stages": ["Inlet", "Spin", "Outlet"]},
+    {"kind": "cutaway", "idea": "Inside the pump, the impeller pushes water outward.",
+     "outside": "Casing", "inside": "Impeller"},
+    {"kind": "compare", "idea": "A pump lifts water; a valve only stops it.", "left": "Pump", "right": "Valve"},
+]
+
+
+def test_each_scene_example_in_the_prompt_is_a_valid_scene_spec():
+    from pipeline import engines
+    for ex in EXAMPLES:
+        engines.validate_spec(ex)          # raises if not valid
+
+
+def test_the_prompt_shows_one_exact_example_per_kind_without_a_wrapper():
+    prompt = llm.build_prompt("x", "en", CLAIMS, CHAPTERS, n_lines=None)
+    for ex in EXAMPLES:
+        assert json.dumps(ex) in prompt, ex["kind"]
+    assert '"scene": {"kind"' not in prompt            # the example is the scene itself, not wrapped
+    assert "null" in prompt                            # no scene is written as null
+    assert "14 words" in prompt and "4 words" in prompt and "5 labels" in prompt
 
 
 def test_the_prompt_names_the_chapters_the_script_must_use():
@@ -149,6 +189,28 @@ def test_a_script_still_unsupported_after_all_attempts_stops_the_run_and_names_t
     assert len(gen.prompts) == 2
 
 
+def test_an_invalid_scene_is_dropped_with_a_reason_and_the_narration_is_kept():
+    bad = _script([_line("L01", "A water pump moves water from a low place to a high place.",
+                         scene={"kind": None, "idea": "Water moves.", "stages": ["A"]})])
+    gen = _gen(json.dumps(bad))
+    script, attempts = llm.write_script("x", "en", CLAIMS, CHAPTERS, gen, max_attempts=1)
+    assert script["lines"][0]["text"].startswith("A water pump")
+    assert script["lines"][0]["scene"] is None
+    dropped = attempts[0]["dropped_scenes"]
+    assert dropped[0]["id"] == "L01" and "kind" in dropped[0]["reason"]
+    assert len(gen.prompts) == 1                       # no retry was needed
+
+
+def test_a_retry_carries_the_allowed_scene_format_with_the_error():
+    bad = _script([_line("L01", "The pump was built in 1900.")])
+    good = _script([_line("L01", "A water pump moves water from a low place to a high place.")])
+    gen = _gen(json.dumps(bad), json.dumps(good))
+    llm.write_script("x", "en", CLAIMS, CHAPTERS, gen, max_attempts=3)
+    retry = gen.prompts[1]
+    assert "1900" in retry and "L01" in retry
+    assert json.dumps(EXAMPLES[0]) in retry and json.dumps(EXAMPLES[2]) in retry   # the allowed formats
+
+
 def test_a_wrong_number_of_chapters_is_rejected_before_the_lines_are_checked():
     one_chapter = {"title": "Pumps", "chapters": CHAPTERS[:1],
                    "lines": [_line("L01", "A water pump moves water from a low place to a high place.")]}
@@ -176,3 +238,59 @@ def test_the_model_is_listed_in_the_model_manifest_with_its_files():
     names = {f.path for f in spec.files}
     assert {"config.json", "tokenizer.json", "model.safetensors.index.json"} <= names
     assert sum(1 for n in names if n.startswith("model-0000")) == 4
+
+
+def _fake_transformers(monkeypatch, calls):
+    """Stub torch and transformers so Qwen4Bit can be built and run without a GPU (records the kwargs)."""
+    import types
+    torch = types.ModuleType("torch")
+    torch.float16 = "float16"
+    torch.cuda = types.SimpleNamespace(empty_cache=lambda: None)
+
+    class T:
+        def __init__(self, rows):
+            self.rows = rows
+            self.shape = (len(rows), len(rows[0]))
+
+        def to(self, device):
+            return self
+
+        def __getitem__(self, i):
+            return self.rows[i]
+
+    class Tok:
+        def apply_chat_template(self, messages, **kw):
+            calls["template"] = kw
+            return {"input_ids": T([[1, 2, 3]]), "attention_mask": T([[1, 1, 1]])}
+
+        def decode(self, ids, **kw):
+            return "ANSWER"
+
+        pad_token_id = 0
+        eos_token_id = 9
+
+    class Model:
+        device = "cuda:0"
+
+        def generate(self, input_ids, **kw):
+            calls["generate"] = kw
+            calls["input_ids"] = input_ids
+            return T([[1, 2, 3, 4]])
+
+    tr = types.ModuleType("transformers")
+    tr.AutoTokenizer = types.SimpleNamespace(from_pretrained=lambda p: Tok())
+    tr.AutoModelForCausalLM = types.SimpleNamespace(from_pretrained=lambda p, **kw: (calls.update(load=kw), Model())[1])
+    tr.BitsAndBytesConfig = lambda **kw: kw
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    monkeypatch.setitem(sys.modules, "transformers", tr)
+
+
+def test_generate_passes_the_attention_mask_and_the_dtype(monkeypatch, tmp_path):
+    """Kaggle warned about the missing attention mask and the deprecated torch_dtype argument."""
+    calls = {}
+    _fake_transformers(monkeypatch, calls)
+    q = llm.Qwen4Bit(tmp_path, "cuda:0", log=lambda *a: None)
+    assert q.generate("write") == "ANSWER"
+    assert calls["generate"]["attention_mask"].rows == [[1, 1, 1]]
+    assert "torch_dtype" not in calls["load"] and calls["load"]["dtype"] == "float16"
+    assert calls["template"].get("return_dict") is True

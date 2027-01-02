@@ -112,3 +112,15 @@ def test_a_refused_script_keeps_every_refused_attempt_in_the_log(tmp_path):
     log = json.loads((ctx.bundle / "docs" / "script_attempts.json").read_text(encoding="utf-8"))
     assert len(log["attempts"]) == 2
     assert log["attempts"][0]["rejected"][0]["id"] == "L01"
+
+
+def test_a_dropped_scene_is_flagged_in_the_run_not_silent(tmp_path):
+    cfg_chapters = yaml.safe_load((ROOT / "config.yaml").read_text(encoding="utf-8"))["chapters"]
+    script = _good_script(cfg_chapters)
+    script["lines"][0]["scene"] = {"idea": "Water moves.", "stages": ["A", "B"]}      # no kind
+    answer = json.dumps(script)
+    ctx = _ctx(tmp_path, dry_run=False, factory=lambda m, d, log=print: FakeEngine([answer], []))
+    out = S.s02_script(ctx, CLAIMS)
+    assert [ln["id"] for ln in out["lines"]] == ["L01", "L02"]
+    assert out["lines"][0]["scene"] is None
+    assert any(stage == "script" and "L01" in msg and "scene" in msg for stage, msg in ctx.flags)

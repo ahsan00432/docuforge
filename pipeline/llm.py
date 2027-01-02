@@ -23,6 +23,18 @@ LLM_SPEC_REVISION = "a09a35458c702b33eeacc393d103063234e8bc28"   # checked on th
 MAX_NEW_TOKENS = 3000
 REQUIRED_KEYS = ("id", "chapter", "text", "claim_ids", "is_reconstruction", "visual_idea")
 _NUMBER = re.compile(r"\d+(?:[.,]\d+)*")
+# The exact scene format, one example per engine kind. A scene is the object itself in the line's "scene"
+# field (no wrapper), or null. Limits are those of engines.py: idea 14 words, labels 4 words, at most 5 labels.
+SCENE_EXAMPLES = (
+    {"kind": "flow", "idea": "Water moves from the well to the tank.", "stages": ["Well", "Pump", "Tank"]},
+    {"kind": "cycle", "idea": "The impeller spins water around again.", "stages": ["Inlet", "Spin", "Outlet"]},
+    {"kind": "cutaway", "idea": "Inside the pump, the impeller pushes water outward.",
+     "outside": "Casing", "inside": "Impeller"},
+    {"kind": "compare", "idea": "A pump lifts water; a valve only stops it.", "left": "Pump", "right": "Valve"},
+)
+SCENE_RULES = ("idea: one sentence, at most 14 words; labels: at most 4 words each, at most 5 labels per scene; "
+               "flow needs 2 to 5 stages, cycle needs 3 to 5 stages, cutaway needs outside and inside, "
+               "compare needs left and right. Write \"scene\": null when no scene helps the line.")
 
 
 def quantization_settings() -> dict:
@@ -79,12 +91,25 @@ def support_problems(line: dict, claims: dict, language: str = "en", chapter_ids
         for name in _names(text):
             if name.lower() not in pool_lower:
                 problems.append(f"name {name} is not in the cited claims")
-    if "scene" in line and line["scene"] is not None:
-        try:
-            engines.validate_spec(line["scene"])
-        except engines.EngineError as e:
-            problems.append(f"scene is not valid: {e}")
     return problems
+
+
+def scene_problems(line: dict) -> list:
+    """Reasons the line's scene is not usable (empty list: no scene, or a valid one). A bad scene is dropped
+    by write_script and flagged; it never rejects the narration."""
+    scene = line.get("scene")
+    if scene is None:
+        return []
+    try:
+        engines.validate_spec(scene)
+    except engines.EngineError as e:
+        return [str(e)]
+    return []
+
+
+def _scene_formats() -> str:
+    lines = [json.dumps(ex) for ex in SCENE_EXAMPLES]
+    return "Allowed scene formats (one per kind; the object itself, no wrapper):\n" + "\n".join(lines)
 
 
 # Function words that are capitalised only because they start a sentence. Every other capitalised word is a
@@ -113,7 +138,6 @@ def build_prompt(idea: str, language: str, claims: dict, chapters: list, n_lines
         f"- {cid}: \"{c.get('quote') or c.get('claim')}\" (source: {c.get('source', '?')}, "
         f"{c.get('location', '')})" for cid, c in claims.items())
     chapter_lines = "\n".join(f"- {c['id']}: {c['title']}" for c in chapters)
-    kinds = ", ".join(engines.KINDS)
     parts = [
         "You write the script for a short documentary.",
         f"Documentary idea: {idea.strip() or '(no idea given: use the claims only)'}",
@@ -123,8 +147,7 @@ def build_prompt(idea: str, language: str, claims: dict, chapters: list, n_lines
         "If a line dramatises something that no claim says, set is_reconstruction to true; do not state it as fact.",
         f"Chapters (use these ids, in order):\n{chapter_lines}",
         f"Claims:\n{claim_lines}",
-        "Each line may carry a scene: {\"kind\": one of " + kinds + ", \"idea\": one sentence, "
-        "\"stages\" or \"parts\" as the kind needs}. Labels are short.",
+        "Each line has a \"scene\" field: " + SCENE_RULES + "\n" + _scene_formats(),
     ]
     if n_lines:
         parts.append(f"Write about {n_lines} lines.")
@@ -156,16 +179,21 @@ def write_script(idea: str, language: str, claims: dict, chapters: list, generat
         if expected_chapters is not None and len(script.get("chapters") or []) != expected_chapters:
             record["chapter_problem"] = (f"the script has {len(script.get('chapters') or [])} chapters; "
                                          f"config.yaml needs {expected_chapters}")
+        record["dropped_scenes"] = []
         for ln in script.get("lines") or []:
             reasons = support_problems(ln, claims, language, chapter_ids)
             if reasons:
                 record["rejected"].append({"id": ln.get("id", "?"), "reasons": reasons})
+            bad_scene = scene_problems(ln)
+            if bad_scene:
+                record["dropped_scenes"].append({"id": ln.get("id", "?"), "reason": "; ".join(bad_scene)})
+                ln["scene"] = None
         attempts.append(record)
         if not record["rejected"] and not record["chapter_problem"] and script.get("lines"):
-            return script, attempts
+            return script, attempts   # dropped scenes (if any) are in attempts[-1]["dropped_scenes"]
         last_problems = [record["chapter_problem"]] if record["chapter_problem"] else []
         last_problems += [f"{r['id']}: {'; '.join(r['reasons'])}" for r in record["rejected"]]
-        feedback = "\n".join(f"- {p}" for p in last_problems if p)
+        feedback = "\n".join(f"- {p}" for p in last_problems if p) + "\n" + _scene_formats()
     err = ValidationError(f"the script was refused after {max_attempts} attempts: " + " | ".join(last_problems))
     err.attempts = attempts          # every attempt, so the run can save them for review
     raise err
@@ -181,15 +209,18 @@ class Qwen4Bit:
         self.tokenizer = AutoTokenizer.from_pretrained(str(local_dir))
         self.model = AutoModelForCausalLM.from_pretrained(
             str(local_dir), quantization_config=BitsAndBytesConfig(**quantization_settings()),
-            device_map={"": device}, torch_dtype=torch.float16)
+            device_map={"": device}, dtype=torch.float16)
         self.device = device
         self.label = f"{LLM_SPEC_REPO} (4-bit NF4, {device})"
 
     def generate(self, prompt: str) -> str:
         messages = [{"role": "user", "content": prompt}]
-        ids = self.tokenizer.apply_chat_template(messages, add_generation_prompt=True, return_tensors="pt")
-        ids = ids.to(self.model.device)
-        out = self.model.generate(ids, max_new_tokens=MAX_NEW_TOKENS, do_sample=False)
+        enc = self.tokenizer.apply_chat_template(messages, add_generation_prompt=True, return_tensors="pt",
+                                                 return_dict=True)
+        ids = enc["input_ids"].to(self.model.device)
+        mask = enc["attention_mask"].to(self.model.device)
+        out = self.model.generate(ids, attention_mask=mask, max_new_tokens=MAX_NEW_TOKENS, do_sample=False,
+                                  pad_token_id=self.tokenizer.eos_token_id)
         return self.tokenizer.decode(out[0][ids.shape[1]:], skip_special_tokens=True)
 
 
