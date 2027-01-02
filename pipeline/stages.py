@@ -11,6 +11,7 @@ import os
 from datetime import datetime
 import shutil
 import subprocess
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -596,46 +597,108 @@ TTS_VERSION = "tts-kokoro-v1"   # bump when the real narration path changes what
 
 
 def _gpu_pool(ctx: Ctx):
+    """The pool for a run: one device per GPU with its VRAM capacity (from nvidia-smi); the CPU when there is no GPU."""
     from . import gpu
-    from .resources import detect_gpus, vram_line
+    from .resources import detect_gpus, gpu_memory, vram_line
     if ctx.gpu_pool is not None:
         return ctx.gpu_pool
-    return gpu.GpuPool(gpu.devices_for(detect_gpus()), log=ctx.log, vram=vram_line)
+    n = detect_gpus()
+    if n == 0:
+        return gpu.GpuPool(gpu.devices_for(0), log=ctx.log, vram=vram_line, capacity_gb={"cpu": float("inf")})
+    capacity = {f"cuda:{i}": total / 1024 for i, (_used, total) in gpu_memory().items()}
+    if len(capacity) < n:                       # no nvidia-smi: ask torch for each GPU's total memory
+        capacity = _torch_capacity_gb(n)
+    return gpu.GpuPool(gpu.devices_for(n), log=ctx.log, vram=vram_line, capacity_gb=capacity)
 
 
-def _kokoro_take(ctx: Ctx, line_id, speech, idx, tts, seed_base, lang_code, keep, pool):
-    """A real English take, in two phases so that one heavy model is on the GPU at a time: Kokoro makes every
-    attempt and is unloaded; then faster-whisper (large-v3-turbo) checks each attempt and is unloaded."""
+def _torch_capacity_gb(n: int) -> dict:
+    """{'cuda:i': total GB} from torch; empty when torch cannot tell (then shared placement is refused)."""
+    try:
+        import torch
+        return {f"cuda:{i}": torch.cuda.get_device_properties(i).total_memory / 1024 ** 3 for i in range(n)}
+    except Exception:
+        return {}
+
+
+class _RealEngines:
+    """Kokoro and Whisper for one narration stage. Each is loaded on first use, kept for every line in the batch,
+    and unloaded when the stage ends (also when it fails). Both share a GPU within its VRAM budget."""
+
+    def __init__(self, ctx: Ctx, lang_code: str):
+        from . import asr as engines_asr
+        from . import tts as engines_tts
+        self.ctx, self.lang_code = ctx, lang_code
+        self.engines_asr, self.engines_tts = engines_asr, engines_tts
+        self.pool = _gpu_pool(ctx)
+        self.models_dir = ctx.models_dir or M.default_models_dir()
+        self.stack = ExitStack()
+        self._kokoro = None
+        self._whisper = None
+
+    def _enter(self, name, load, unload, vram_gb):
+        from .gpu import GpuError
+        try:
+            _dev, model = self.stack.enter_context(self.pool.use(name, load=load, unload=unload, vram_gb=vram_gb))
+        except (M.FetchError, self.engines_tts.EngineError, self.engines_asr.AsrError, GpuError) as e:
+            raise ValidationError(f"{name.capitalize()} could not be loaded: {e}") from e
+        return model
+
+    def kokoro(self):
+        if self._kokoro is None:
+            factory = self.ctx.tts_factory or self.engines_tts.load_kokoro
+            self._kokoro = self._enter("kokoro", lambda dev: factory(self.models_dir, dev, self.ctx.log),
+                                       self.engines_tts.unload_engine, self.engines_tts.KOKORO_VRAM_GB)
+        return self._kokoro
+
+    def whisper(self):
+        if self._whisper is None:
+            make = self.ctx.asr_factory or self.engines_asr.load_whisper
+            self._whisper = self._enter("whisper",
+                                        lambda dev: make(self.models_dir, self.lang_code, log=self.ctx.log, device=dev),
+                                        self.engines_asr.unload_whisper, self.engines_asr.WHISPER_VRAM_GB)
+        return self._whisper
+
+    def close(self):
+        self.stack.close()
+        self._kokoro = self._whisper = None
+
+
+def _kokoro_take(ctx: Ctx, line_id, speech, idx, tts, seed_base, lang_code, keep, engines: "_RealEngines"):
+    """A real English take: Kokoro makes each attempt and faster-whisper checks it; both stay loaded for the batch."""
     from . import asr as engines_asr
     from . import tts as engines_tts
-    from .gpu import GpuError
-    factory = ctx.tts_factory or engines_tts.load_kokoro
-    asr_make = ctx.asr_factory or engines_asr.load_whisper
-    models_dir = ctx.models_dir or M.default_models_dir()
     try:
-        with pool.use("kokoro", load=lambda dev: factory(models_dir, dev, ctx.log),
-                      unload=engines_tts.unload_engine) as (_dev, eng):
-            takes = [eng.synth(speech, speed=engines_tts.attempt_speed(a)) for a in range(1, tts["max_attempts"] + 1)]
-        with pool.use("whisper", load=lambda dev: asr_make(models_dir, lang_code, log=ctx.log, device=dev),
-                      unload=engines_asr.unload_whisper) as (_dev2, recognizer):
-            wav, take = best_take(line_id, speech, idx, tts, seed_base, lang_code, keep=keep,
-                                  synth=lambda text, seed, attempt: takes[attempt - 1],
-                                  recognize=lambda wav_, attempt, lid: engines_asr.transcribe_words(
-                                      recognizer, wav_, lang_code))
-            take["asr"] = recognizer.label
-            take["asr_warnings"] = list(recognizer.warnings)
-    except (M.FetchError, engines_tts.EngineError, engines_asr.AsrError, GpuError) as e:
-        raise ValidationError(f"Kokoro or Whisper could not be loaded or used: {e}") from e
+        wav, take = best_take(line_id, speech, idx, tts, seed_base, lang_code, keep=keep,
+                              synth=lambda text, seed, attempt: engines.kokoro().synth(
+                                  text, speed=engines_tts.attempt_speed(attempt)),
+                              recognize=lambda wav_, attempt, lid: engines_asr.transcribe_words(
+                                  engines.whisper(), wav_, lang_code))
+    except (M.FetchError, engines_tts.EngineError, engines_asr.AsrError) as e:
+        raise ValidationError(f"Kokoro or Whisper could not be used: {e}") from e
+    take["asr"] = engines.whisper().label
+    take["asr_warnings"] = list(engines.whisper().warnings)
     return wav, take
 
 
+TTS_VERSION = "tts-kokoro-v1"   # bump when the real narration path changes what a take is
+
+
 def s03_narration(ctx: Ctx, script: dict):
+    """Narration for every line. A real run keeps Kokoro and Whisper loaded for the whole batch and unloads them."""
+    engines = None if ctx.dry_run else _RealEngines(ctx, languages.profile(ctx_language(ctx)).code)
+    try:
+        return _narrate(ctx, script, engines)
+    finally:
+        if engines is not None:
+            engines.close()
+
+
+def _narrate(ctx: Ctx, script: dict, engines):
     tts = ctx.cfg["tts"]
     seed_base = ctx.cfg["seed_base"]
     lang = languages.profile(ctx_language(ctx))
     rec_dir = ctx.recordings_dir or RECORDINGS_DIR
     results, used_stub, used_kokoro = {}, False, False
-    pool = _gpu_pool(ctx) if not ctx.dry_run else None
     for idx, ln in enumerate(script["lines"]):
         speech = qa.normalize_for_speech(ln["text"], lang.code)
         out = ctx.p("media", "audio", "narration", f"{ln['id']}.wav")
@@ -653,7 +716,7 @@ def s03_narration(ctx: Ctx, script: dict):
                         "note": "user recording; no ASR check was run on it"}
             elif source == "kokoro":
                 kept = []
-                wav, take = _kokoro_take(ctx, ln["id"], speech, idx, tts, seed_base, lang.code, kept, pool)
+                wav, take = _kokoro_take(ctx, ln["id"], speech, idx, tts, seed_base, lang.code, kept, engines)
                 take["source"] = "kokoro"
                 for w in take.get("asr_warnings", []):
                     ctx.flag("narration", f"{ln['id']}: {w}")

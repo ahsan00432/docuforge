@@ -79,42 +79,58 @@ def devices_for(n_gpus: int) -> list:
     return [f"cuda:{i}" for i in range(n_gpus)]
 
 
-class GpuPool:
-    """One heavy-model slot per device. A model is placed on a free device; a device that holds a model is never
-    given a second one. Each load and unload is logged with the device's VRAM (`vram(device)` returns text or None).
-    Pipeline stages run one after another, so on a single GPU the model is unloaded before the next one loads."""
+HEADROOM = 0.9   # a GPU's declared VRAM budget: 90% of its capacity, the rest is left for CUDA and spikes
 
-    def __init__(self, devices=("cpu",), log=print, vram=None):
+
+class GpuPool:
+    """Places heavy models on devices.
+
+    A model with a declared `vram_gb` may share a GPU with others while their declared VRAM fits the budget
+    (capacity_gb[device] * HEADROOM). A model without `vram_gb` is exclusive: it needs a device with no other
+    model on it (the large models: LLM, image, video). A device with no known capacity holds one model at a time.
+    Each load and unload is logged with the device's VRAM (`vram(device)` returns text or None)."""
+
+    def __init__(self, devices=("cpu",), log=print, vram=None, capacity_gb=None):
         self.devices = list(devices)
-        self.slots = {d: HeavyModels() for d in self.devices}
         self.log = log
         self.vram = vram
+        self.capacity_gb = dict(capacity_gb or {})
+        self._held = {d: [] for d in self.devices}      # device -> [(name, declared GB or None for exclusive)]
 
-    def _busy(self, device):
-        return self.slots[device].loaded is not None
+    def _fits(self, device, need):
+        held = self._held[device]
+        if any(v is None for _name, v in held):
+            return False                                 # an exclusive model holds the device
+        if need is None:
+            return not held
+        cap = self.capacity_gb.get(device)
+        if cap is None:
+            return not held
+        return sum(v for _name, v in held) + need <= cap * HEADROOM
 
     def _note(self, name, device, what):
         extra = self.vram(device) if self.vram else None
         self.log(f"[gpu] {name} on {device}: {what}" + (f"; {extra}" if extra else ""))
 
     @contextmanager
-    def use(self, name, load, unload):
-        free = [d for d in self.devices if not self._busy(d)]
+    def use(self, name, load, unload, vram_gb=None):
+        need = None if vram_gb is None else float(vram_gb)
+        free = [d for d in self.devices if self._fits(d, need)]
         if not free:
-            held = ", ".join(f"{d} ({self.slots[d].loaded})" for d in self.devices)
-            raise GpuError(f"no free device for {name}: {held} already hold a heavy model")
+            held = ", ".join(f"{d} ({', '.join(n for n, _v in self._held[d]) or 'empty'})" for d in self.devices)
+            raise GpuError(f"no free device for {name}"
+                           + (f" ({need} GB)" if need is not None else " (exclusive)") + f": {held}")
         device = free[0]
-
-        def loader():
-            self._note(name, device, "loading")
-            return load(device)
-
-        def unloader(model):
+        self._note(name, device, "loading")
+        model = load(device)
+        entry = (name, need)
+        self._held[device].append(entry)
+        try:
+            self._note(name, device, "loaded")
+            yield device, model
+        finally:
             try:
                 unload(model)
             finally:
+                self._held[device].remove(entry)
                 self._note(name, device, "unloaded")
-
-        with self.slots[device].use(name, load=loader, unload=unloader) as model:
-            self._note(name, device, "loaded")
-            yield device, model

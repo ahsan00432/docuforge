@@ -74,6 +74,46 @@ def test_the_model_is_unloaded_and_the_device_freed_even_when_the_stage_fails():
         assert dev == "cuda:0"                                   # the device is free again
 
 
+def test_small_models_share_a_gpu_within_its_declared_vram_budget():
+    pool = gpu.GpuPool(["cuda:0"], log=lambda *_: None, capacity_gb={"cuda:0": 15.0})
+    with pool.use("kokoro", load=lambda d: "k", unload=lambda m: None, vram_gb=1.0) as (d1, _m1):
+        with pool.use("whisper", load=lambda d: "w", unload=lambda m: None, vram_gb=2.5) as (d2, _m2):
+            assert (d1, d2) == ("cuda:0", "cuda:0")          # both loaded on the same GPU
+
+
+def test_a_model_that_would_exceed_the_budget_goes_to_another_gpu_or_is_refused():
+    pool = gpu.GpuPool(["cuda:0", "cuda:1"], log=lambda *_: None, capacity_gb={"cuda:0": 15.0, "cuda:1": 15.0})
+    with pool.use("llm", load=lambda d: "l", unload=lambda m: None, vram_gb=12.0) as (d1, _m):
+        with pool.use("whisper", load=lambda d: "w", unload=lambda m: None, vram_gb=2.5) as (d2, _w):
+            assert (d1, d2) == ("cuda:0", "cuda:1")          # 12 + 2.5 > 13.5 (90% of 15): not on cuda:0
+            with pytest.raises(gpu.GpuError, match="no free device"):
+                with pool.use("big", load=lambda d: "b", unload=lambda m: None, vram_gb=13.0):
+                    pass
+
+
+def test_an_exclusive_model_needs_an_empty_gpu_and_blocks_the_others():
+    pool = gpu.GpuPool(["cuda:0"], log=lambda *_: None, capacity_gb={"cuda:0": 15.0})
+    with pool.use("flux", load=lambda d: "f", unload=lambda m: None):            # no vram_gb: exclusive
+        with pytest.raises(gpu.GpuError, match="no free device"):
+            with pool.use("kokoro", load=lambda d: "k", unload=lambda m: None, vram_gb=1.0):
+                pass
+
+
+def test_a_shared_model_is_refused_when_the_gpu_capacity_is_unknown():
+    pool = gpu.GpuPool(["cuda:0"], log=lambda *_: None)                           # no capacity given
+    with pool.use("kokoro", load=lambda d: "k", unload=lambda m: None, vram_gb=1.0):
+        with pytest.raises(gpu.GpuError):
+            with pool.use("whisper", load=lambda d: "w", unload=lambda m: None, vram_gb=2.5):
+                pass
+
+
+def test_cpu_shares_its_memory_without_a_limit():
+    pool = gpu.GpuPool(["cpu"], log=lambda *_: None, capacity_gb={"cpu": float("inf")})
+    with pool.use("kokoro", load=lambda d: "k", unload=lambda m: None, vram_gb=1.0) as (d1, _a):
+        with pool.use("whisper", load=lambda d: "w", unload=lambda m: None, vram_gb=2.5) as (d2, _b):
+            assert (d1, d2) == ("cpu", "cpu")
+
+
 def test_vram_is_logged_before_load_after_load_and_after_unload():
     lines = []
     pool = gpu.GpuPool(["cuda:0"], log=lines.append, vram=lambda d: f"VRAM {d} 1/15360 MB")
@@ -155,21 +195,23 @@ def run_env(monkeypatch, tmp_path):
     return SimpleNamespace(events=events, models_dir=models_dir)
 
 
-def _run(tmp_path, run_env, n_gpus, log_lines):
+def _run(tmp_path, run_env, n_gpus, log_lines, script=SCRIPT):
     cfg = yaml.safe_load((ROOT / "config.yaml").read_text(encoding="utf-8"))
     bundle = tmp_path / "en"
     (bundle / "docs").mkdir(parents=True, exist_ok=True)
     (bundle / "media/audio/narration").mkdir(parents=True, exist_ok=True)
-    pool = gpu.GpuPool(gpu.devices_for(n_gpus), log=log_lines.append, vram=lambda d: f"VRAM {d}")
+    capacity = {"cpu": float("inf")} if n_gpus == 0 else {f"cuda:{i}": 15.0 for i in range(n_gpus)}
+    pool = gpu.GpuPool(gpu.devices_for(n_gpus), log=log_lines.append, vram=lambda d: f"VRAM {d}",
+                       capacity_gb=capacity)
     ctx = S.Ctx(bundle=bundle, temp=tmp_path / "temp", cfg=cfg, manifest=Manifest(bundle), fixtures=ROOT / "fixtures",
                 dry_run=False, auto_approve=False, log=log_lines.append,
                 settings={"language": "en", "prompt": "", "sources": []},
                 recordings_dir=tmp_path / "none", models_dir=run_env.models_dir, gpu_pool=pool)
-    S.s03_narration(ctx, SCRIPT)
+    S.s03_narration(ctx, script)
     return ctx
 
 
-def test_a_real_run_on_one_gpu_unloads_kokoro_before_whisper_loads(tmp_path, run_env, monkeypatch):
+def test_one_gpu_keeps_kokoro_and_whisper_loaded_together_and_unloads_both_at_the_end(tmp_path, run_env, monkeypatch):
     order = []
     orig_load = tts.load_kokoro
 
@@ -178,13 +220,27 @@ def test_a_real_run_on_one_gpu_unloads_kokoro_before_whisper_loads(tmp_path, run
         return orig_load(md, device, log)
     monkeypatch.setattr(tts, "load_kokoro", load_and_log)
     monkeypatch.setattr(tts, "unload_engine", lambda e: order.append(("kokoro unload", None)))
+    monkeypatch.setattr(asr, "unload_whisper", lambda e: order.append(("whisper unload", None)))
     lines = []
     _run(tmp_path, run_env, 1, lines)
     assert order[0] == ("kokoro load", "cuda:0")
-    assert ("kokoro unload", None) in order
-    assert run_env.events and run_env.events[0][0] == "whisper load"
+    assert run_env.events[0] == ("whisper load", "cuda", 0)           # loaded while kokoro is still held
+    assert order.index(("kokoro unload", None)) > 0
+    assert set(order[-2:]) == {("kokoro unload", None), ("whisper unload", None)}   # both unloaded at the end
     text = "\n".join(lines)
     assert "[gpu] kokoro on cuda:0: loading" in text and "[gpu] whisper on cuda:0: unloaded" in text
+
+
+def test_a_batch_of_lines_loads_each_model_once(tmp_path, run_env, monkeypatch):
+    loads = []
+    orig_load = tts.load_kokoro
+    monkeypatch.setattr(tts, "load_kokoro", lambda md, device, log=print: loads.append("kokoro") or orig_load(md, device, log))
+    three = {"chapters": [{"id": "C1"}], "lines": [
+        {"id": f"L0{i}", "chapter": "C1", "text": f"Line number {i} is about the water.", "claim_ids": []}
+        for i in range(1, 4)]}
+    _run(tmp_path, run_env, 1, [], script=three)
+    assert loads == ["kokoro"]                                        # one load for the whole batch
+    assert len(run_env.events) == 1 and run_env.events[0][0] == "whisper load"
 
 
 def test_a_cpu_run_uses_cpu_and_says_so(tmp_path, run_env):
@@ -199,3 +255,12 @@ def test_two_gpu_run_still_loads_one_model_at_a_time(tmp_path, run_env):
     _run(tmp_path, run_env, 2, lines)
     # whisper takes the free GPU after kokoro unloads: CTranslate2 takes the name 'cuda' and an index (0 here)
     assert run_env.events[0] == ("whisper load", "cuda", 0)
+
+
+def test_capacity_falls_back_to_torch_when_nvidia_smi_is_missing(monkeypatch):
+    from pipeline import resources, stages
+    monkeypatch.setattr(resources, "detect_gpus", lambda: 2)
+    monkeypatch.setattr(resources, "gpu_memory", lambda: {})
+    monkeypatch.setattr(stages, "_torch_capacity_gb", lambda n: {"cuda:0": 15.0, "cuda:1": 15.0})
+    pool = stages._gpu_pool(SimpleNamespace(gpu_pool=None, log=lambda *_: None))
+    assert pool.capacity_gb == {"cuda:0": 15.0, "cuda:1": 15.0}

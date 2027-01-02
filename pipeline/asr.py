@@ -15,6 +15,7 @@ from .model_fetch import fetch_model, spec_by_name
 
 ASR_RATE = 16000
 MIXER_RATE = 48000           # stages.SR
+WHISPER_VRAM_GB = 2.5       # declared budget: measured ~1.7 GB after load on a T4 (Phase 2 Kaggle log)
 MIN_FP16_CAPABILITY = 7      # compute capability 7.0+ (Volta, Turing such as the T4) runs float16
 
 

@@ -20,6 +20,7 @@ SR = 48000                 # the mixer rate (stages.SR)
 KOKORO_SR = 24000          # Kokoro's output rate
 KOKORO_LANG = "a"          # American English
 KOKORO_VOICE = "af_heart"  # a voice listed in the manifest (voices/af_heart.pt)
+KOKORO_VRAM_GB = 1.0      # declared budget: measured ~0.46 GB peak on a T4 (Phase 2 Kaggle log)
 
 
 class EngineError(RuntimeError):
