@@ -60,3 +60,6 @@ models:
   video: "HunyuanVideo 1.5 480p I2V step-distilled (license excludes EU/UK/KR); fallback Wan 2.2 TI2V-5B (24 GB floor, does not fit T4 unquantized)"
   upscale: "Real-ESRGAN x4plus (BSD-3-Clause)"
   asr: "faster-whisper large-v3-turbo (MIT), cpu int8"
+
+llm:
+  max_attempts: 3       # script writes before the run stops and names the refused lines

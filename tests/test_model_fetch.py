@@ -162,7 +162,7 @@ def test_hunyuan_is_refused_in_excluded_regions(tmp_path):
 def test_manifest_is_pinned_and_licensed():
     assert M.check_manifest_shape() == []
     names = [s.name for s in M.MANIFEST]
-    assert names == ["kokoro", "whisper", "flux2_klein", "hunyuan_i2v", "realesrgan_x4"]
+    assert names == ["kokoro", "whisper", "flux2_klein", "hunyuan_i2v", "qwen_llm", "realesrgan_x4"]   # qwen_llm: item 10
 
 
 def test_manifest_matches_the_verified_ids():
@@ -173,6 +173,7 @@ def test_manifest_matches_the_verified_ids():
         "flux2_klein": ("black-forest-labs/FLUX.2-klein-4B", "e7b7dc27f91deacad38e78976d1f2b499d76a294"),
         "hunyuan_i2v": ("tencent/HunyuanVideo-1.5", "9b49404b3f5df2a8f0b31df27a0c7ab872e7b038"),
         "realesrgan_x4": ("ai-forever/Real-ESRGAN", "8110204ebf8d25c031b66c26c2d1098aa831157e"),
+        "qwen_llm": ("Qwen/Qwen2.5-7B-Instruct", "a09a35458c702b33eeacc393d103063234e8bc28"),
     }
     for name, (repo, rev) in want.items():
         s = M.spec_by_name(name)

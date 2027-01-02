@@ -5,3 +5,7 @@ kokoro==0.9.4
 faster-whisper==1.1.1
 # Pinned torch for the Kaggle GPU venv (CUDA 12.8 wheels; installed with uv into the Python 3.12 venv).
 torch==2.8.0
+# 4-bit script LLM (item 10): transformers loads Qwen2.5-7B-Instruct in NF4 through bitsandbytes.
+transformers==4.57.1
+bitsandbytes==0.46.1
+accelerate==1.10.1

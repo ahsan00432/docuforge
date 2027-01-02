@@ -67,6 +67,7 @@ class Ctx:
     tts_factory: object = None                     # test seam: f(models_dir, device, log) -> engine; default Kokoro
     asr_factory: object = None                     # test seam: f(models_dir, language, log) -> engine; default Whisper
     gpu_pool: object = None                        # gpu.GpuPool; default: one slot per detected GPU (or CPU)
+    llm_factory: object = None                     # test seam: f(models_dir, device, log) -> engine with .generate; default 4-bit Qwen
 
     def p(self, *parts) -> Path:
         return self.bundle.joinpath(*parts)
@@ -447,8 +448,11 @@ def ctx_language(ctx: Ctx) -> str:
 
 
 def s02_script(ctx: Ctx, claims: dict):
-    src = ctx.fixtures / languages.profile(ctx_language(ctx)).fixture_script
-    script = json.loads(src.read_text(encoding="utf-8"))
+    if ctx.dry_run:
+        src = ctx.fixtures / languages.profile(ctx_language(ctx)).fixture_script
+        script = json.loads(src.read_text(encoding="utf-8"))
+    else:
+        script = _script_from_llm(ctx, claims)
     check_chapters(script, ctx.cfg)
     chapter_ids = [c["id"] for c in script["chapters"]]
     seen = set()
@@ -472,13 +476,38 @@ def s02_script(ctx: Ctx, claims: dict):
         raise ValidationError("script has no factual lines")
     check_scenes(ctx, script)
 
-    if ctx.settings.get("prompt"):
-        ctx.flag("script", "PROMPT is not yet used: the script is the built-in fixture in this build")
     run_step(ctx.manifest, "s02_script",
              [script, sorted(claims), ctx.settings.get("prompt", ""), ctx.settings.get("language")],
              ctx.p("docs", "script.json"),
              lambda tmp: save_json_atomic(tmp, script), qa.validate_json, min_bytes=2)
     return script
+
+
+def _script_from_llm(ctx: Ctx, claims: dict) -> dict:
+    """The script and scene specs from the 4-bit LLM (llm.py). The model is exclusive on its GPU and is unloaded
+    when the script is written or refused. Every attempt is saved in docs/script_attempts.json."""
+    from . import llm
+    n = ctx.cfg["chapters"]
+    chapters = [{"id": f"C{i}", "title": "(choose a title)"} for i in range(1, n + 1)]
+    factory = ctx.llm_factory or llm.load_llm
+    models_dir = ctx.models_dir or M.default_models_dir()
+    pool = _gpu_pool(ctx)
+    attempts_cfg = int((ctx.cfg.get("llm") or {}).get("max_attempts", 3))
+    with pool.use("llm", load=lambda dev: factory(models_dir, dev, ctx.log), unload=llm.unload_llm) as (_dev, engine):
+        try:
+            script, attempts = llm.write_script(ctx.settings.get("prompt", ""), ctx_language(ctx), claims, chapters,
+                                                engine.generate, max_attempts=attempts_cfg, expected_chapters=n)
+        except ValidationError as e:
+            save_json_atomic(ctx.p("docs", "script_attempts.json"),
+                             _attempt_log(ctx, engine, attempts_cfg, getattr(e, "attempts", [])))
+            raise
+    save_json_atomic(ctx.p("docs", "script_attempts.json"), _attempt_log(ctx, engine, attempts_cfg, attempts))
+    return script
+
+
+def _attempt_log(ctx: Ctx, engine, max_attempts: int, attempts=None) -> dict:
+    return {"model": getattr(engine, "label", "llm"), "max_attempts": max_attempts,
+            "language": ctx_language(ctx), "attempts": attempts or []}
 
 
 def check_scenes(ctx: Ctx, script: dict):

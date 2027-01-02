@@ -90,6 +90,18 @@ MANIFEST = (
         repo_total_bytes=371771397110,
     ),
     ModelSpec(
+        name="qwen_llm", stage="script", repo="Qwen/Qwen2.5-7B-Instruct",
+        revision="a09a35458c702b33eeacc393d103063234e8bc28", license="apache-2.0",
+        files=(ModelFile("model-00001-of-00004.safetensors"), ModelFile("model-00002-of-00004.safetensors"),
+               ModelFile("model-00003-of-00004.safetensors"), ModelFile("model-00004-of-00004.safetensors"),
+               ModelFile("model.safetensors.index.json"), ModelFile("config.json"),
+               ModelFile("generation_config.json"), ModelFile("tokenizer.json"), ModelFile("tokenizer_config.json"),
+               ModelFile("vocab.json"), ModelFile("merges.txt")),
+        notes="Script and scene-spec writer: 7.6B, bf16 weights (15.2 GB) loaded in 4-bit NF4 (about 5.5 GB VRAM). "
+              "Hindi and Urdu output quality is NOT VERIFIED on this model.",
+        repo_total_bytes=15231299640,
+    ),
+    ModelSpec(
         name="realesrgan_x4", stage="upscale", repo="ai-forever/Real-ESRGAN",
         revision="8110204ebf8d25c031b66c26c2d1098aa831157e", license="not declared on the repo (upstream xinntao/Real-ESRGAN is BSD-3)",
         files=(ModelFile("RealESRGAN_x4.pth"),),

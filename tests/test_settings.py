@@ -80,10 +80,10 @@ def test_missing_source_file_is_rejected_and_a_url_is_accepted(tmp_path):
     assert run.check_settings(url) == []
 
 
-def test_prompt_not_used_warning_is_given_when_a_prompt_is_set():
+def test_prompt_note_says_what_a_real_run_does_with_the_prompt():
     s = run.resolve_settings(NO_CLI, {**EMPTY_BLOCK, "PROMPT": "A story"}, CFG)
     text = "\n".join(run.describe_settings(s))
-    assert "PROMPT is not yet used" in text
+    assert "a real run writes the script from PROMPT" in text     # changed in item 10: the LLM uses PROMPT
     assert "language: en" in text and "sources: 1" in text
 
 

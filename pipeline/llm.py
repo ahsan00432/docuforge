@@ -1,0 +1,215 @@
+"""Item 10: a 4-bit LLM writes the script and the scene specs from the claims. Every line is checked.
+
+- The model: Qwen/Qwen2.5-7B-Instruct at a pinned revision (Apache-2.0), loaded in 4-bit NF4 with float16
+  compute (bitsandbytes). It is exclusive on a GPU: nothing else is loaded with it.
+- The prompt: the documentary idea (PROMPT), the language, the claims with their quotes, and the chapter ids.
+- The checks on each line, in order of strictness:
+  1. it cites at least one claim (or is marked is_reconstruction, which the viewer is told);
+  2. every cited claim id exists;
+  3. every number is in the cited claims (digits folded, so 1868 and १८६८ match);
+  4. for English, every name (a capitalised word that is not at a sentence start) is in the cited claims;
+  5. a scene spec passes engines.validate_spec.
+- A refused script is sent back once per attempt with the reasons. If the last attempt is still refused, the
+  run stops and names the lines: nothing is dropped silently.
+"""
+import json
+import re
+
+from . import engines, languages, textnorm
+from .errors import ValidationError
+
+LLM_SPEC_REPO = "Qwen/Qwen2.5-7B-Instruct"
+LLM_SPEC_REVISION = "a09a35458c702b33eeacc393d103063234e8bc28"   # checked on the Hugging Face API
+MAX_NEW_TOKENS = 3000
+REQUIRED_KEYS = ("id", "chapter", "text", "claim_ids", "is_reconstruction", "visual_idea")
+_NUMBER = re.compile(r"\d+(?:[.,]\d+)*")
+
+
+def quantization_settings() -> dict:
+    """bitsandbytes 4-bit: NF4 weights, float16 compute. Passed as BitsAndBytesConfig(**this)."""
+    return {"load_in_4bit": True, "bnb_4bit_quant_type": "nf4", "bnb_4bit_compute_dtype": "float16"}
+
+
+def parse_script(text: str) -> dict:
+    """The first JSON object in the model's answer (a code fence or prose around it is allowed)."""
+    decoder = json.JSONDecoder()
+    start = text.find("{")
+    while start != -1:
+        try:
+            obj, _end = decoder.raw_decode(text, start)
+            if isinstance(obj, dict) and "lines" in obj:
+                return obj
+        except json.JSONDecodeError:
+            pass
+        start = text.find("{", start + 1)
+    raise ValidationError("the model's answer has no JSON script (an object with 'lines')")
+
+
+def _numbers(s: str) -> set:
+    return {n.replace(",", "") for n in _NUMBER.findall(textnorm.fold_digits(s))}
+
+
+def support_problems(line: dict, claims: dict, language: str = "en", chapter_ids=None) -> list:
+    """Reasons this line must not be used (empty list: the line is supported by its claims)."""
+    problems = []
+    missing = [k for k in REQUIRED_KEYS if k not in line]
+    if missing:
+        return [f"missing keys {missing}"]
+    text = str(line.get("text") or "")
+    if not text.strip():
+        problems.append("empty text")
+    if chapter_ids is not None and line["chapter"] not in chapter_ids:
+        problems.append(f"unknown chapter {line['chapter']}")
+    cited = list(line.get("claim_ids") or [])
+    reconstruction = bool(line.get("is_reconstruction"))
+    if not cited and not reconstruction:
+        problems.append("cites no claim: give the claim ids it comes from, or mark is_reconstruction true")
+    known = []
+    for cid in cited:
+        if cid in claims:
+            known.append(claims[cid])
+        else:
+            problems.append(f"cites unknown claim {cid}")
+    pool = " ".join(f"{c.get('claim', '')} {c.get('quote', '')}" for c in known)
+    pool_numbers = _numbers(pool)
+    for n in sorted(_numbers(text) - pool_numbers):
+        problems.append(f"number {n} is not in the cited claims")
+    if languages.profile(language).checks_names and not reconstruction and known:
+        pool_lower = pool.lower()
+        for name in _names(text):
+            if name.lower() not in pool_lower:
+                problems.append(f"name {name} is not in the cited claims")
+    if "scene" in line and line["scene"] is not None:
+        try:
+            engines.validate_spec(line["scene"])
+        except engines.EngineError as e:
+            problems.append(f"scene is not valid: {e}")
+    return problems
+
+
+# Function words that are capitalised only because they start a sentence. Every other capitalised word is a
+# name or a term, and must appear in the cited claims, wherever it stands in the sentence.
+_FUNCTION_WORDS = {
+    "the", "a", "an", "it", "this", "that", "these", "those", "in", "on", "at", "for", "after", "before", "when",
+    "while", "as", "and", "but", "or", "so", "if", "then", "there", "here", "they", "he", "she", "we", "you", "i",
+    "his", "her", "their", "our", "its", "by", "from", "with", "to", "of", "not", "no", "yes", "one", "each",
+    "every", "all", "some", "many", "most", "more", "first", "last", "today", "now", "during", "until", "because",
+}
+
+
+def _names(text: str) -> list:
+    """Capitalised words that are not common function words."""
+    names = []
+    for raw in text.split():
+        word = raw.strip(".,;:!?\"'()[]")
+        if word and word[0].isupper() and word.isalpha() and len(word) > 1 and word.lower() not in _FUNCTION_WORDS:
+            names.append(word)
+    return names
+
+
+def build_prompt(idea: str, language: str, claims: dict, chapters: list, n_lines=None, feedback=None) -> str:
+    name = languages.profile(language).name
+    claim_lines = "\n".join(
+        f"- {cid}: \"{c.get('quote') or c.get('claim')}\" (source: {c.get('source', '?')}, "
+        f"{c.get('location', '')})" for cid, c in claims.items())
+    chapter_lines = "\n".join(f"- {c['id']}: {c['title']}" for c in chapters)
+    kinds = ", ".join(engines.KINDS)
+    parts = [
+        "You write the script for a short documentary.",
+        f"Documentary idea: {idea.strip() or '(no idea given: use the claims only)'}",
+        f"Write all narration text in {name}.",
+        "Use only these claims. Every factual line cites the claim ids it comes from in claim_ids.",
+        "Every number and every name in a line must appear in the claims that line cites.",
+        "If a line dramatises something that no claim says, set is_reconstruction to true; do not state it as fact.",
+        f"Chapters (use these ids, in order):\n{chapter_lines}",
+        f"Claims:\n{claim_lines}",
+        "Each line may carry a scene: {\"kind\": one of " + kinds + ", \"idea\": one sentence, "
+        "\"stages\" or \"parts\" as the kind needs}. Labels are short.",
+    ]
+    if n_lines:
+        parts.append(f"Write about {n_lines} lines.")
+    if feedback:
+        parts.append("Your previous answer was refused. Fix these and write the whole script again:\n" + feedback)
+    parts.append("Answer with one JSON object only: {\"title\": str, \"chapters\": [{\"id\", \"title\"}], "
+                 "\"lines\": [{\"id\", \"chapter\", \"text\", \"claim_ids\", \"mood\", \"visual_idea\", "
+                 "\"is_reconstruction\", \"scene\"}]}")
+    return "\n\n".join(parts)
+
+
+def write_script(idea: str, language: str, claims: dict, chapters: list, generate, *, max_attempts: int = 3,
+                 expected_chapters: int = None, n_lines: int = None):
+    """Returns (script, attempts). `generate(prompt) -> text` is the model. Raises ValidationError when the last
+    attempt is still refused; the message names every refused line and reason."""
+    feedback, attempts, last_problems = None, [], []
+    chapter_ids = [c["id"] for c in chapters]
+    for n in range(1, max_attempts + 1):
+        prompt = build_prompt(idea, language, claims, chapters, n_lines=n_lines, feedback=feedback)
+        record = {"attempt": n, "rejected": [], "chapter_problem": ""}
+        try:
+            script = parse_script(generate(prompt))
+        except ValidationError as e:
+            record["error"] = str(e)
+            attempts.append(record)
+            last_problems = [str(e)]
+            feedback = f"- {e}"
+            continue
+        if expected_chapters is not None and len(script.get("chapters") or []) != expected_chapters:
+            record["chapter_problem"] = (f"the script has {len(script.get('chapters') or [])} chapters; "
+                                         f"config.yaml needs {expected_chapters}")
+        for ln in script.get("lines") or []:
+            reasons = support_problems(ln, claims, language, chapter_ids)
+            if reasons:
+                record["rejected"].append({"id": ln.get("id", "?"), "reasons": reasons})
+        attempts.append(record)
+        if not record["rejected"] and not record["chapter_problem"] and script.get("lines"):
+            return script, attempts
+        last_problems = [record["chapter_problem"]] if record["chapter_problem"] else []
+        last_problems += [f"{r['id']}: {'; '.join(r['reasons'])}" for r in record["rejected"]]
+        feedback = "\n".join(f"- {p}" for p in last_problems if p)
+    err = ValidationError(f"the script was refused after {max_attempts} attempts: " + " | ".join(last_problems))
+    err.attempts = attempts          # every attempt, so the run can save them for review
+    raise err
+
+
+class Qwen4Bit:
+    """The real model. Loaded in 4-bit on the GPU the pool gives it; `generate(prompt)` returns the answer text."""
+
+    def __init__(self, local_dir, device: str, log=print):
+        import torch
+        from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
+        log(f"llm: loading {LLM_SPEC_REPO} @ {LLM_SPEC_REVISION[:12]} in 4-bit on {device}")
+        self.tokenizer = AutoTokenizer.from_pretrained(str(local_dir))
+        self.model = AutoModelForCausalLM.from_pretrained(
+            str(local_dir), quantization_config=BitsAndBytesConfig(**quantization_settings()),
+            device_map={"": device}, torch_dtype=torch.float16)
+        self.device = device
+        self.label = f"{LLM_SPEC_REPO} (4-bit NF4, {device})"
+
+    def generate(self, prompt: str) -> str:
+        messages = [{"role": "user", "content": prompt}]
+        ids = self.tokenizer.apply_chat_template(messages, add_generation_prompt=True, return_tensors="pt")
+        ids = ids.to(self.model.device)
+        out = self.model.generate(ids, max_new_tokens=MAX_NEW_TOKENS, do_sample=False)
+        return self.tokenizer.decode(out[0][ids.shape[1]:], skip_special_tokens=True)
+
+
+def load_llm(models_dir, device: str, log=print):
+    from pathlib import Path
+    from . import model_fetch
+    spec = model_fetch.spec_by_name("qwen_llm")
+    try:
+        model_fetch.fetch_model(spec, Path(models_dir), log=log)
+    except model_fetch.FetchError as e:
+        raise ValidationError(f"the script model could not be downloaded: {e}")
+    return Qwen4Bit(Path(models_dir) / spec.name, device, log=log)
+
+
+def unload_llm(engine) -> None:
+    import gc
+    engine.model = None
+    gc.collect()
+    try:
+        import torch
+        torch.cuda.empty_cache()
+    except Exception:
+        pass

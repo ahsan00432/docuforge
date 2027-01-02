@@ -166,7 +166,7 @@ def describe_settings(s: dict) -> list:
              f"  gen_res: {s.get('gen_res')} ({o.get('gen_res', 'default')})",
              f"  sample: {s.get('sample') or '(none)'} ({o.get('sample', 'default')})"]
     if s["prompt"]:
-        lines.append("  warning: PROMPT is not yet used; the script is the built-in fixture in this build")
+        lines.append("  note: a real run writes the script from PROMPT with the LLM; a dry run uses the built-in fixture script")
     return lines
 
 
