@@ -13,3 +13,4 @@ static-ffmpeg==3.0
 # Not pinned here: torch, kokoro and faster-whisper (GPU runs) are in requirements-gpu.txt; torch comes from Kaggle.
 fonttools==4.69.1
 spacy==3.8.7
+click==8.5.1
