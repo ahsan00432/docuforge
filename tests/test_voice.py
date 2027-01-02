@@ -55,11 +55,13 @@ def test_missing_urdu_recording_is_an_error_in_a_real_run(tmp_path):
     assert "recordings/ur/L02.wav" in str(e.value) or "ur/L02.wav" in str(e.value)
 
 
-def test_real_run_for_english_and_hindi_refuses_without_the_engine(tmp_path):
-    for code in ("en", "hi"):
-        with pytest.raises(ValidationError) as e:
-            S.voice_source(L.profile(code), "L01", tmp_path, dry_run=False)
-        assert "not available in this build" in str(e.value)
+def test_real_run_for_english_uses_kokoro_and_hindi_still_refuses(tmp_path):
+    # Item 6 (Phase 2) changed this: English real runs use Kokoro, loaded through model_fetch (test_kokoro.py).
+    # Hindi has no verified engine in this build, so its real run is still refused.
+    assert S.voice_source(L.profile("en"), "L01", tmp_path, dry_run=False) == ("kokoro", None)
+    with pytest.raises(ValidationError) as e:
+        S.voice_source(L.profile("hi"), "L01", tmp_path, dry_run=False)
+    assert "not available in this build" in str(e.value)
 
 
 def test_dry_run_labels_the_stub_with_the_planned_engine(tmp_path):

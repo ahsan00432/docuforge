@@ -100,6 +100,17 @@ MANIFEST = (
 )
 
 
+def default_models_dir() -> Path:
+    """Where model files go: DOCUFORGE_MODELS if set; the Kaggle scratch folder on Kaggle; otherwise a hidden
+    folder in the repository (.cache is never committed). Never the output folder."""
+    env = os.environ.get("DOCUFORGE_MODELS", "").strip()
+    if env:
+        return Path(env)
+    if Path("/kaggle/temp").exists():
+        return DEFAULT_MODELS_DIR
+    return Path(__file__).resolve().parents[1] / ".cache" / "models"
+
+
 def spec_by_name(name: str) -> ModelSpec:
     for s in MANIFEST:
         if s.name == name:

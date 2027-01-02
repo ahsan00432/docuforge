@@ -20,6 +20,7 @@ from PIL import Image, ImageDraw, ImageFont
 from scipy.ndimage import uniform_filter1d
 
 from . import engines, languages
+from . import model_fetch as M
 from . import package as pkg
 from . import qa, timing, xml_export
 from .errors import GateRequired, ValidationError
@@ -61,6 +62,8 @@ class Ctx:
     flags: list = field(default_factory=list)
     settings: dict = field(default_factory=dict)   # effective prompt, language, sources (see run.py)
     recordings_dir: Path = None                    # user recordings: <dir>/<lang>/<line_id>.wav (section 5)
+    models_dir: Path = None                        # model files (model_fetch); default: model_fetch.default_models_dir()
+    tts_factory: object = None                     # test seam: f(models_dir, device, log) -> engine; default Kokoro
 
     def p(self, *parts) -> Path:
         return self.bundle.joinpath(*parts)
@@ -494,17 +497,19 @@ def stub_asr(text: str, attempt: int, line_id: str):
     return words
 
 
-def best_take(line_id, speech, idx, tts, seed_base, language="en", keep=None):
+def best_take(line_id, speech, idx, tts, seed_base, language="en", keep=None, synth=None, recognize=None):
+    """Try up to max_attempts takes and keep the best. `synth(speech, seed, attempt)` makes a take and
+    `recognize(wav, attempt, line_id)` returns its words; the stub engine is used when they are not given."""
     ref = qa.words_for_compare(speech, language)
     allowed = qa.allowed_errors(len(ref), tts["max_wer"])
     best = None
     attempts = []
     for attempt in range(1, tts["max_attempts"] + 1):
         seed = seed_base + idx * 100 + (attempt - 1) * tts["seed_step"]
-        wav = stub_tts(speech, seed)
+        wav = synth(speech, seed, attempt) if synth else stub_tts(speech, seed)
         if keep is not None:
             keep.append((attempt, wav))   # every attempt, so the unchosen ones can go in the takes bin
-        hyp = stub_asr(speech, attempt, line_id)
+        hyp = recognize(wav, attempt, line_id) if recognize else stub_asr(speech, attempt, line_id)
         hyp = [tok for w in hyp for tok in qa.words_for_compare(w, language)]   # same normalization as the reference
         errs = qa.word_errors(ref, hyp)
         rms = float(np.sqrt(np.mean(wav.astype(np.float64) ** 2)))
@@ -554,6 +559,8 @@ def voice_source(p: languages.Profile, line_id: str, recordings_dir: Path, dry_r
         return "recording", rec
     if dry_run:
         return "stub", None
+    if p.tts_engine == "kokoro":
+        return "kokoro", None          # loaded through model_fetch when the line is made (see _kokoro_take)
     if p.tts_engine == "recording":
         raise ValidationError(f"missing recording: recordings/{p.code}/{line_id}.wav. Urdu TTS is NOT VERIFIED, so "
                               "each line needs your own recording; nothing is generated in its place.")
@@ -583,18 +590,48 @@ def load_recording(path: Path) -> np.ndarray:
     return wav
 
 
+TTS_VERSION = "tts-kokoro-v1"   # bump when the real narration path changes what a take is
+
+
+def _device_for_tts() -> str:
+    from .resources import detect_gpus
+    return "cuda" if detect_gpus() > 0 else "cpu"
+
+
+def _kokoro_take(ctx: Ctx, line_id, speech, idx, tts, seed_base, lang_code, keep):
+    """A real English take: Kokoro makes every attempt while it is loaded, then it is unloaded. The speech check
+    is the stub recognizer until faster-whisper is wired in (item 7); the take record says so."""
+    from . import tts as engines_tts
+    from .gpu import GpuError, HeavyModels
+    factory = ctx.tts_factory or engines_tts.load_kokoro
+    models_dir = ctx.models_dir or M.default_models_dir()
+    device = _device_for_tts()
+    try:
+        heavy = HeavyModels()
+        with heavy.use("kokoro", load=lambda: factory(models_dir, device, ctx.log),
+                       unload=engines_tts.unload_engine) as eng:
+            takes = [eng.synth(speech, speed=engines_tts.attempt_speed(a)) for a in range(1, tts["max_attempts"] + 1)]
+    except (M.FetchError, engines_tts.EngineError, GpuError) as e:
+        raise ValidationError(f"Kokoro could not be loaded or used: {e}") from e
+    wav, take = best_take(line_id, speech, idx, tts, seed_base, lang_code, keep=keep,
+                          synth=lambda text, seed, attempt: takes[attempt - 1])
+    take["asr"] = "stub"
+    return wav, take
+
+
 def s03_narration(ctx: Ctx, script: dict):
     tts = ctx.cfg["tts"]
     seed_base = ctx.cfg["seed_base"]
     lang = languages.profile(ctx_language(ctx))
     rec_dir = ctx.recordings_dir or RECORDINGS_DIR
-    results, used_stub = {}, False
+    results, used_stub, used_kokoro = {}, False, False
     for idx, ln in enumerate(script["lines"]):
         speech = qa.normalize_for_speech(ln["text"], lang.code)
         out = ctx.p("media", "audio", "narration", f"{ln['id']}.wav")
         key = f"s03_narration:{ln['id']}"
         source, rec_path = voice_source(lang, ln["id"], rec_dir, ctx.dry_run)
         used_stub = used_stub or source == "stub"
+        used_kokoro = used_kokoro or source == "kokoro"
         rec_hash = file_digest(rec_path) if rec_path else None   # content, not the path string
 
         def produce(tmp, ln=ln, speech=speech, idx=idx, source=source, rec_path=rec_path):
@@ -603,6 +640,11 @@ def s03_narration(ctx: Ctx, script: dict):
                 take = {"speech_text": speech, "source": "recording", "attempts": [], "chosen_seed": None,
                         "errors": None, "allowed": None, "status": "done", "duration": len(wav) / SR,
                         "note": "user recording; no ASR check was run on it"}
+            elif source == "kokoro":
+                kept = []
+                wav, take = _kokoro_take(ctx, ln["id"], speech, idx, tts, seed_base, lang.code, kept)
+                take["source"] = "kokoro"
+                takes_alternates(ctx, ln["id"], kept, take)
             else:
                 kept = []
                 wav, take = best_take(ln["id"], speech, idx, tts, seed_base, lang.code, keep=kept)
@@ -613,7 +655,7 @@ def s03_narration(ctx: Ctx, script: dict):
             # Keep the take record beside the audio, so a cached run reports the same seed and attempts.
             save_json_atomic(take_record_path(ctx, ln["id"]), take)
 
-        run_step(ctx.manifest, key, [speech, idx, tts, seed_base, lang.code, source, rec_hash], out, produce,
+        run_step(ctx.manifest, key, [speech, idx, tts, seed_base, lang.code, source, rec_hash, TTS_VERSION], out, produce,
                  lambda p: qa.validate_wav(p), min_bytes=ctx.cfg["min_bytes"]["wav"])
         rec = results.get(ln["id"])
         if rec and rec["status"] == "needs_review":
@@ -623,6 +665,9 @@ def s03_narration(ctx: Ctx, script: dict):
             ctx.flag("narration", f"{ln['id']} needs review (cached)")
     if used_stub:
         ctx.flag("narration", f"{lang.name} narration is a silent stub in this dry run; planned engine: {lang.tts_note}")
+    if used_kokoro:
+        ctx.flag("narration", "Kokoro made the narration; the speech check uses the stub recognizer until "
+                              "faster-whisper is wired in (item 7)")
     durations, report = {}, {}
     for ln in script["lines"]:
         info = sf.info(ctx.p("media", "audio", "narration", f"{ln['id']}.wav"))

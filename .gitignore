@@ -11,3 +11,4 @@ pipe_out/
 *.zip
 *.rar
 .env
+.cache/
