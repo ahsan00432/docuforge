@@ -6,7 +6,7 @@ Secrets: HF_TOKEN is read from Kaggle Secrets (or the environment). It is never 
 """
 
 # ---------------- settings: edit here ----------------
-MODE = "dry-run"               # dry-run: CPU stub run, PROMPT may be empty | run: real run, PROMPT required
+MODE = "dry-run"               # dry-run: CPU stub run, PROMPT may be empty | run: real run, PROMPT required | gpu-check: Kaggle GPU check (Kokoro + Whisper)
 PROMPT = """"""                 # the documentary idea; an empty PROMPT is allowed only in dry-run
 LANGUAGE = "en"                # en | hi | ur
 ASPECT = "16:9"                # 16:9 | 9:16 | 1:1
@@ -33,7 +33,8 @@ REPO_DIR = Path("/kaggle/working/docuforge")
 VENV_DIR = KAGGLE_TEMP / ".venv"
 MODELS_DIR = KAGGLE_TEMP / "models"
 OUT_DIR = Path("/kaggle/working/out")
-MODES = ("dry-run", "run")
+MODES = ("dry-run", "run", "gpu-check")
+PY_TARGET = "3.12"             # kokoro 0.9.4 needs Python < 3.13; the venv is built by uv on this version
 SAMPLES = ("pump", "lighthouse")
 VALID_RES = ("360p", "480p")
 VALID_LANG = ("en", "hi", "ur")
@@ -56,7 +57,7 @@ def check_settings(prompt: str, language: str, aspect: str, gen_res: str, mode: 
         problems.append(f"LENGTH_MINUTES must be a positive number of minutes, not {length!r}")
     if mode not in MODES:
         problems.append(f"MODE must be one of {MODES}, not {mode!r}")
-    if not prompt.strip() and mode != "dry-run":
+    if not prompt.strip() and mode == "run":
         problems.append("PROMPT is empty: write the documentary idea at the top of this cell "
                         "(an empty PROMPT is allowed only in dry-run)")
     if language not in VALID_LANG:
@@ -102,17 +103,40 @@ def ensure_repo(url: str, branch: str, dest: Path) -> str:
                           capture_output=True, text=True, check=True).stdout.strip()
 
 
+def uv_command() -> list:
+    """The uv tool (installs Python 3.12 venvs and pip packages quickly). Installed with pip if missing."""
+    found = shutil.which("uv")
+    if found:
+        return [found]
+    log("uv not found: installing it with pip")
+    subprocess.run([sys.executable, "-m", "pip", "install", "-q", "uv"], check=True)
+    return [sys.executable, "-m", "uv"]
+
+
 def make_venv(venv: Path) -> None:
-    """Python's venv with the system packages visible (so Kaggle's CUDA torch can be reused). virtualenv if venv fails."""
+    """A fresh venv on Python PY_TARGET (3.12), built by uv. Nothing from the host Python is reused."""
     if (venv / "bin" / "python").exists():
         return
     venv.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        subprocess.run([sys.executable, "-m", "venv", "--system-site-packages", str(venv)], check=True)
-    except subprocess.CalledProcessError:
-        log("venv failed; installing virtualenv and retrying")
-        subprocess.run([sys.executable, "-m", "pip", "install", "-q", "virtualenv"], check=True)
-        subprocess.run([sys.executable, "-m", "virtualenv", "--system-site-packages", str(venv)], check=True)
+    subprocess.run([*uv_command(), "venv", "--python", PY_TARGET, str(venv)], check=True)
+
+
+def short_version(version: str) -> str:
+    """'3.12.3' -> '3.12': the venv is compared by major and minor version only."""
+    return ".".join(str(version).split(".")[:2])
+
+
+def gpu_library_dirs(venv) -> list:
+    """The NVIDIA library folders that the venv's torch wheels install (nvidia/*/lib)."""
+    return [str(d) for d in sorted(Path(venv).glob("lib/python*/site-packages/nvidia/*/lib")) if d.is_dir()]
+
+
+def run_env(venv) -> dict:
+    """The environment for a venv's Python: its NVIDIA libraries first on LD_LIBRARY_PATH."""
+    env = dict(os.environ)
+    old = env.get("LD_LIBRARY_PATH", "")
+    env["LD_LIBRARY_PATH"] = ":".join(gpu_library_dirs(venv) + ([old] if old else []))
+    return env
 
 
 def venv_python(venv: Path) -> str:
@@ -120,12 +144,12 @@ def venv_python(venv: Path) -> str:
 
 
 def env_fingerprint(repo: Path, py_version: str) -> str:
-    """Hash of the pinned requirements and the Python version; stored in the venv after a good install."""
+    """Hash of the pinned requirements and the Python version (major.minor); stored in the venv after a good install."""
     req = (Path(repo) / "requirements.txt").read_bytes()
     gpu = Path(repo) / "requirements-gpu.txt"
     if gpu.exists():
         req += b"\n--requirements-gpu--\n" + gpu.read_bytes()
-    return hashlib.sha256(py_version.encode("utf-8") + b"\0" + req).hexdigest()
+    return hashlib.sha256(short_version(py_version).encode("utf-8") + b"\0" + req).hexdigest()
 
 
 def python_version(py: str) -> str | None:
@@ -171,8 +195,8 @@ def venv_usable(venv: Path, repo: Path, base_version: str = None, imports=None):
     version = python_version(py)
     if not version:
         return False, "venv python does not run"
-    expected = base_version or sys.version.split()[0]
-    if version != expected:
+    expected = base_version or PY_TARGET
+    if short_version(version) != short_version(expected):
         return False, f"python version {version} != {expected}"
     state_file = venv / ENV_STATE_NAME
     if not state_file.exists():
@@ -211,10 +235,8 @@ def prepare_venv(repo: Path, venv: Path, log=log):
     rebuild_venv(venv)
     make_venv(venv)
     py = venv_python(venv)
-    report = torch_report(py)
-    log(f"torch: {report}")
-    reuse = bool(report.get("cuda")) and "error" not in report
-    install_requirements(py, repo, reuse_torch=reuse)
+    install_requirements(py, repo)
+    log(f"torch: {torch_report(py)}")
     write_env_state(venv, repo, py)
     log("rebuilt .venv and installed requirements")
     return py, "rebuilt", reason
@@ -248,22 +270,17 @@ def requirements_without_torch(req_file: Path) -> list:
     return keep
 
 
-def install_requirements(py: str, repo: Path, reuse_torch: bool) -> None:
-    req = repo / "requirements.txt"
-    if reuse_torch:
-        tmp = VENV_DIR / "requirements.no-torch.txt"
-        tmp.write_text("\n".join(requirements_without_torch(req)) + "\n")
-        target = tmp
-        log("reusing the Kaggle torch; installing the other requirements")
-    else:
-        target = req
-        log("installing torch with the requirements (no usable CUDA torch found)")
-    subprocess.run([py, "-m", "pip", "install", "-q", "--upgrade", "pip"], check=True)
-    subprocess.run([py, "-m", "pip", "install", "-q", "-r", str(target)], check=True)
-    gpu = repo / "requirements-gpu.txt"
+def install_requirements(py: str, repo: Path) -> None:
+    """One uv install into the venv: requirements.txt and, when present, requirements-gpu.txt (pins torch)."""
+    files = [Path(repo) / "requirements.txt"]
+    gpu = Path(repo) / "requirements-gpu.txt"
     if gpu.exists():
-        log("installing the pinned GPU packages (requirements-gpu.txt)")
-        subprocess.run([py, "-m", "pip", "install", "-q", "-r", str(gpu)], check=True)
+        files.append(gpu)
+    log("installing " + ", ".join(f.name for f in files) + " with uv into the venv")
+    cmd = [*uv_command(), "pip", "install", "--python", py]
+    for f in files:
+        cmd += ["-r", str(f)]
+    subprocess.run(cmd, check=True)
 
 
 def resume_model_downloads(models_dir: Path = None, log=log) -> dict:
@@ -312,10 +329,17 @@ def run_pipeline(py: str, repo: Path, prompt: str, language: str, aspect: str, o
     cmd = [py, str(repo / "run.py"), command, "--prompt-file", str(prompt_file),
            "--language", language, "--aspect", aspect, "--out", str(out), *extra_args]
     log(f"running: run.py {command} --language " + language + " --aspect " + aspect)
-    env = dict(os.environ)
+    env = run_env(Path(py).parents[1])              # the venv's NVIDIA libraries on LD_LIBRARY_PATH
     if RESTORE_FROM:
         env["RESTORE_FROM"] = RESTORE_FROM          # run.py searches this first, then /kaggle/input
     return subprocess.run(cmd, cwd=str(repo), env=env).returncode
+
+
+def run_gpu_check(py: str, repo: Path) -> int:
+    """Runs tools/gpu_smoke.py (Kokoro and Whisper on the GPU, one take) in the venv."""
+    log("GPU check: tools/gpu_smoke.py (Kokoro, then Whisper, one take)")
+    cmd = [py, str(Path(repo) / "tools" / "gpu_smoke.py")]
+    return subprocess.run(cmd, cwd=str(repo), env=run_env(Path(py).parents[1])).returncode
 
 
 def main(argv=None) -> int:
@@ -335,6 +359,8 @@ def main(argv=None) -> int:
     commit = ensure_repo(REPO_URL, BRANCH, REPO_DIR)
     log(f"repo at {commit}")
     py, _status, _reason = prepare_venv(REPO_DIR, VENV_DIR, log=log)
+    if MODE == "gpu-check":
+        return run_gpu_check(py, REPO_DIR)
     report = torch_report(py)
     if not report.get("cuda"):
         log("no CUDA GPU visible to torch: this run cannot use the GPU models")

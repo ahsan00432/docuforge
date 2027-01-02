@@ -5,6 +5,7 @@ import json
 import os
 import re
 import sys
+from types import SimpleNamespace
 from contextlib import redirect_stdout
 from pathlib import Path
 
@@ -78,6 +79,12 @@ def _fake_repo(tmp_path):
     repo.mkdir()
     (repo / "requirements.txt").write_text("numpy==2.3.5\nPyYAML==6.0.4\n", encoding="utf-8")
     return repo
+
+
+@pytest.fixture(autouse=True)
+def _venv_target_is_the_running_python(monkeypatch):
+    """Tests build venvs from the running interpreter, so the target is its major.minor (3.12 on Kaggle)."""
+    monkeypatch.setattr(K, "PY_TARGET", ".".join(sys.version.split()[0].split(".")[:2]))
 
 
 def _valid_venv(tmp_path, repo):
@@ -196,7 +203,7 @@ def test_model_resume_uses_temp_models_and_logs_reused_restored_rebuilt(tmp_path
 def test_the_cell_clones_this_branch_and_defaults_to_dry_run():
     assert K.BRANCH == "arena/fd353ad5-docuforge"
     assert K.MODE == "dry-run"
-    assert K.MODES == ("dry-run", "run")
+    assert K.MODES == ("dry-run", "run", "gpu-check")     # gpu-check added in Phase 2 (fix 1)
 
 
 def test_empty_prompt_is_allowed_in_dry_run_and_refused_in_run():
@@ -259,17 +266,16 @@ def test_gpu_packages_are_pinned_in_their_own_file_and_not_in_the_cpu_requiremen
 
 
 def test_install_also_installs_the_gpu_requirements(tmp_path, monkeypatch):
+    """Rewritten for fix 1: both files go in one uv install into the venv (not two pip calls)."""
     repo = _fake_repo(tmp_path)
     (repo / "requirements-gpu.txt").write_text("kokoro==0.9.4\n", encoding="utf-8")
     calls = []
-
-    class Done:
-        returncode = 0
-    monkeypatch.setattr(K.subprocess, "run", lambda cmd, **kw: calls.append(cmd) or Done())
-    K.install_requirements("py", repo, reuse_torch=False)
-    targets = [c[-1] for c in calls if "-r" in c]
-    assert any(t.endswith("requirements.txt") for t in targets)
-    assert any(t.endswith("requirements-gpu.txt") for t in targets)
+    monkeypatch.setattr(K, "uv_command", lambda: ["uv"])
+    monkeypatch.setattr(K.subprocess, "run", lambda cmd, **kw: calls.append(cmd) or SimpleNamespace(returncode=0))
+    K.install_requirements("py", repo)
+    assert len(calls) == 1
+    targets = [calls[0][i + 1] for i, x in enumerate(calls[0]) if x == "-r"]
+    assert [t.split("/")[-1] for t in targets] == ["requirements.txt", "requirements-gpu.txt"]
 
 
 def test_fingerprint_changes_when_the_gpu_requirements_change(tmp_path):
@@ -280,3 +286,85 @@ def test_fingerprint_changes_when_the_gpu_requirements_change(tmp_path):
     (repo / "requirements-gpu.txt").write_text("kokoro==0.9.5\n", encoding="utf-8")
     c = K.env_fingerprint(repo, "3.11.2")
     assert len({a, b, c}) == 3
+
+
+# ---- Phase 2 fix 1: Python 3.12 venv built by uv, torch pinned, NVIDIA libraries on LD_LIBRARY_PATH
+
+
+
+def test_the_venv_is_built_by_uv_with_python_312(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(K, "uv_command", lambda: ["uv"])
+    monkeypatch.setattr(K.subprocess, "run", lambda cmd, **kw: calls.append(cmd) or SimpleNamespace(returncode=0))
+    K.make_venv(tmp_path / "temp" / ".venv")
+    assert calls[0][:3] == ["uv", "venv", "--python"] and calls[0][3] == K.PY_TARGET
+
+
+def test_the_kaggle_target_python_is_312():
+    text = (ROOT / "tools" / "kaggle_run.py").read_text(encoding="utf-8")
+    assert 'PY_TARGET = "3.12"' in text
+
+
+def test_a_venv_on_another_python_is_refused_for_the_gpu_packages(tmp_path, monkeypatch):
+    monkeypatch.setattr(K, "PY_TARGET", "3.13")          # this sandbox runs 3.11: refused, as a 3.13 venv would be
+    repo = _fake_repo(tmp_path)
+    venv = _valid_venv(tmp_path, repo)
+    ok, reason = K.venv_usable(venv, repo)
+    assert not ok and "3.13" in reason
+
+
+def test_python_version_is_compared_by_major_and_minor_only(tmp_path, monkeypatch):
+    monkeypatch.setattr(K, "PY_TARGET", ".".join(sys.version.split()[0].split(".")[:2]))
+    repo = _fake_repo(tmp_path)
+    venv = _valid_venv(tmp_path, repo)
+    monkeypatch.setattr(K, "imports_work", lambda *a, **kw: True)
+    ok, reason = K.venv_usable(venv, repo)
+    assert ok, reason
+
+
+def test_install_uses_uv_with_both_requirement_files_and_the_venv_python(tmp_path, monkeypatch):
+    repo = _fake_repo(tmp_path)
+    (repo / "requirements-gpu.txt").write_text("torch==2.8.0\nkokoro==0.9.4\n", encoding="utf-8")
+    calls = []
+    monkeypatch.setattr(K, "uv_command", lambda: ["uv"])
+    monkeypatch.setattr(K.subprocess, "run", lambda cmd, **kw: calls.append(cmd) or SimpleNamespace(returncode=0))
+    K.install_requirements("/v/bin/python", repo)
+    installs = [c for c in calls if c[:3] == ["uv", "pip", "install"]]
+    assert len(installs) == 1
+    cmd = installs[0]
+    assert cmd[cmd.index("--python") + 1] == "/v/bin/python"
+    assert [cmd[i + 1].split("/")[-1] for i, x in enumerate(cmd) if x == "-r"] == ["requirements.txt",
+                                                                              "requirements-gpu.txt"]
+
+
+def test_gpu_requirements_pin_torch_2_8_0():
+    assert "torch==2.8.0" in (ROOT / "requirements-gpu.txt").read_text(encoding="utf-8")
+
+
+def test_nvidia_libraries_of_the_venv_are_first_on_ld_library_path(tmp_path, monkeypatch):
+    venv = tmp_path / "temp" / ".venv"
+    lib = venv / "lib" / "python3.12" / "site-packages" / "nvidia" / "cublas" / "lib"
+    lib.mkdir(parents=True)
+    monkeypatch.setenv("LD_LIBRARY_PATH", "/usr/local/lib")
+    env = K.run_env(venv)
+    parts = env["LD_LIBRARY_PATH"].split(":")
+    assert parts[0] == str(lib) and "/usr/local/lib" in parts
+
+
+def test_run_pipeline_gives_run_py_the_nvidia_libraries(tmp_path, monkeypatch):
+    venv = tmp_path / "temp" / ".venv"
+    lib = venv / "lib" / "python3.12" / "site-packages" / "nvidia" / "cudnn" / "lib"
+    lib.mkdir(parents=True)
+    seen = {}
+    monkeypatch.setattr(K, "OUT_DIR", tmp_path / "out")
+    monkeypatch.setattr(K.subprocess, "run", lambda cmd, **kw: seen.update(env=kw["env"]) or SimpleNamespace(returncode=0))
+    K.run_pipeline(str(venv / "bin" / "python"), tmp_path, "", "en", "16:9", tmp_path / "out", command="dry-run")
+    assert str(lib) in seen["env"]["LD_LIBRARY_PATH"].split(":")
+
+
+def test_gpu_check_mode_runs_the_smoke_check_in_the_venv_and_needs_no_prompt(tmp_path, monkeypatch):
+    assert K.check_settings("", "en", "16:9", "360p", "gpu-check") == []
+    seen = []
+    monkeypatch.setattr(K.subprocess, "run", lambda cmd, **kw: seen.append(cmd) or SimpleNamespace(returncode=0))
+    K.run_gpu_check("/v/bin/python", tmp_path)
+    assert seen[0][0] == "/v/bin/python" and seen[0][1].endswith("tools/gpu_smoke.py")

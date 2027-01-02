@@ -3,3 +3,5 @@
 # faster-whisper: speech check (deepdml/faster-whisper-large-v3-turbo-ct2, pinned revision).
 kokoro==0.9.4
 faster-whisper==1.1.1
+# Pinned torch for the Kaggle GPU venv (CUDA 12.8 wheels; installed with uv into the Python 3.12 venv).
+torch==2.8.0
