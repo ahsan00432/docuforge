@@ -498,7 +498,20 @@ def _script_from_llm(ctx: Ctx, claims: dict) -> dict:
     n = ctx.cfg["chapters"]
     chapters = [{"id": f"C{i}", "title": "(choose a title)"} for i in range(1, n + 1)]
     factory = ctx.llm_factory or llm.load_llm
-    models_dir = ctx.models_dir or M.default_models_dir()
+    # Models never go in the output folder (/kaggle/working has a 20 GB limit and is saved).
+    models_dir = M.safe_models_dir(ctx.models_dir or M.default_models_dir(), output_dir=ctx.bundle)
+    models_dir = M.safe_models_dir(models_dir)
+    # After approval (or any resume) the saved script is reused when its inputs have not changed: no second LLM call.
+    inputs_hash = sha256_of(ctx.settings.get("prompt", ""), ctx_language(ctx), claims, n, llm.LLM_SPEC_REVISION)
+    cache = ctx.p("docs", "llm_script.json")
+    if cache.exists():
+        try:
+            saved = json.loads(cache.read_text(encoding="utf-8"))
+        except ValueError:
+            saved = {}
+        if saved.get("input_hash") == inputs_hash and (saved.get("script") or {}).get("lines"):
+            ctx.log("script: reused the saved script (no LLM call): the prompt, language, claims and chapters are unchanged")
+            return saved["script"]
     pool = _gpu_pool(ctx)
     attempts_cfg = int((ctx.cfg.get("llm") or {}).get("max_attempts", 3))
     with pool.use("llm", load=lambda dev: factory(models_dir, dev, ctx.log), unload=llm.unload_llm) as (_dev, engine):
@@ -510,6 +523,7 @@ def _script_from_llm(ctx: Ctx, claims: dict) -> dict:
                              _attempt_log(ctx, engine, attempts_cfg, getattr(e, "attempts", [])))
             raise
     save_json_atomic(ctx.p("docs", "script_attempts.json"), _attempt_log(ctx, engine, attempts_cfg, attempts))
+    save_json_atomic(cache, {"input_hash": inputs_hash, "script": script})
     for dropped in attempts[-1].get("dropped_scenes") or []:
         ctx.flag("script", f"{dropped['id']}: scene dropped ({dropped['reason']}); the narration was kept")
     return script

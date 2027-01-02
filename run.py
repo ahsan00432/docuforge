@@ -31,6 +31,7 @@ from pipeline.errors import GateRequired, TimeBudgetExceeded  # noqa: E402
 from pipeline.resources import preflight  # noqa: E402
 from pipeline.state import Manifest, save_json_atomic  # noqa: E402
 from pipeline import restore as R  # noqa: E402
+from pipeline import model_fetch as M  # noqa: E402
 
 # ===== EDIT HERE =====
 PROMPT = ""            # documentary idea, may be multi-line
@@ -260,19 +261,41 @@ def cmd_approve(args, cfg, bundle, temp) -> int:
 
 
 def cmd_dry_run(args, cfg, bundle, temp, out, settings) -> int:
+    return _run_pipeline(args, cfg, bundle, temp, out, settings, dry=True)
+
+
+def cmd_run(args, cfg, bundle, temp, out, settings) -> int:
+    """A real run: sources, claims, the script from the LLM, then the facts_and_script gate (exit 3)."""
+    return _run_pipeline(args, cfg, bundle, temp, out, settings, dry=False)
+
+
+def _run_pipeline(args, cfg, bundle, temp, out, settings, dry: bool) -> int:
     bundle.mkdir(parents=True, exist_ok=True)
     report, problems = preflight(out, temp)
     print(json.dumps({"preflight": report, "problems": problems}, indent=2))
     log = make_logger(bundle)
     manifest = Manifest(bundle)
-    manifest.data["mode"] = "dry-run"
+    manifest.data["mode"] = "dry-run" if dry else "run"
     record_settings(manifest, settings)
     manifest.save()
     manifest.deadline = session_deadline()
     line, _info = R.resume_line(manifest, restored=getattr(args, "restored", 0))
     log(line)
-    ctx = S.Ctx(bundle=bundle, temp=temp, cfg=cfg, manifest=manifest, fixtures=fixtures_for_sample(settings["sample"]),
-                dry_run=True, auto_approve=True, log=log, settings=settings)
+    if dry:
+        ctx = S.Ctx(bundle=bundle, temp=temp, cfg=cfg, manifest=manifest,
+                    fixtures=fixtures_for_sample(settings["sample"]),
+                    dry_run=True, auto_approve=True, log=log, settings=settings)
+    else:
+        # Real run: the models go to the temp folder (never the output folder), and the disk is checked for the
+        # whole model set before the first download. A placeholder is never used: fixtures stay None.
+        try:
+            models_dir = M.safe_models_dir(M.default_models_dir(), output_dir=out)
+            M.preflight_disk(models_dir, [M.spec_by_name("qwen_llm")])
+        except M.FetchError as e:
+            print(f"models: {e}")
+            return 2
+        ctx = S.Ctx(bundle=bundle, temp=temp, cfg=cfg, manifest=manifest, fixtures=None,
+                    dry_run=False, auto_approve=False, log=log, settings=settings, models_dir=models_dir)
     t0 = time.time()
     try:
         archive, rep = S.run_all(ctx)
@@ -392,13 +415,13 @@ def main(argv=None) -> int:
     if args.command == "dry-run":
         return cmd_dry_run(args, cfg, bundle, temp, out, settings)
 
+    cfg["topic"] = settings["prompt"] or cfg.get("topic")     # PROMPT is the topic (config.yaml is the fallback)
     missing = check_required(cfg)
     if missing:
         print(f"Missing required inputs in config.yaml: {', '.join(missing)}.")
         print("Ask the user for: TOPIC, LANGUAGE (en | hi | ur), SOURCES, LENGTH, and approvals.")
         return 2
-    print("Real GPU backends are not part of this build. Use `dry-run` here; run real jobs on Kaggle.")
-    return 2
+    return cmd_run(args, cfg, bundle, temp, out, settings)
 
 
 if __name__ == "__main__":
