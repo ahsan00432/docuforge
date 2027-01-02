@@ -21,9 +21,21 @@ class _Handler(http.server.BaseHTTPRequestHandler):
     files = {}          # path -> bytes
     fail_next = {}      # path -> number of 503 responses still to send
     seen_auth = []      # Authorization headers received
+    seen_head = []      # paths probed with HEAD (size measurement)
 
     def log_message(self, *a):
         pass
+
+    def do_HEAD(self):
+        path = self.path.split("?")[0]
+        self.seen_head.append(path)
+        if path not in self.files:
+            self.send_response(404)
+            self.end_headers()
+            return
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(self.files[path])))
+        self.end_headers()
 
     def do_GET(self):
         path = self.path.split("?")[0]
@@ -57,6 +69,7 @@ def server():
     _Handler.files = {"/repo/resolve/rev/model.bin": b"x" * 300_000}
     _Handler.fail_next = {}
     _Handler.seen_auth = []
+    _Handler.seen_head = []
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
     t = threading.Thread(target=srv.serve_forever, daemon=True)
     t.start()
@@ -220,3 +233,68 @@ def test_resume_models_resumes_partial_and_skips_valid_files(server, tmp_path, m
     assert (models / "u" / "model.bin").read_bytes() == data and not partial.exists()
     assert not (models / "v" / "model.bin").exists(), "an unstarted model is not downloaded at startup"
     assert "t/model.bin" in summary["reused"] and "u/model.bin" in summary["resumed"]
+
+
+# ---------- Phase 1, item 2: the disk check counts only the selected files ----------
+def _usage(free):
+    return type("U", (), {"free": free, "total": free, "used": 0})()
+
+
+def _spec_files(files, total):
+    return M.ModelSpec(name="t", stage="x", repo="repo", revision="a" * 40, license="mit",
+                       files=tuple(files), repo_total_bytes=total)
+
+
+def test_disk_check_counts_only_the_selected_files(server, tmp_path, monkeypatch):
+    """The repo total is 1 PB, but only one 300 kB file is selected: the run must not refuse for the repo."""
+    data = _Handler.files["/repo/resolve/rev/model.bin"]
+    monkeypatch.setattr(M.shutil, "disk_usage", lambda p: _usage(free=5_000_000))
+    monkeypatch.setattr(M, "file_url", lambda s, p: server + "/repo/resolve/rev/" + p)
+    spec = _spec_files([M.ModelFile("model.bin", size_bytes=len(data), sha256=_sha(data))], total=10 ** 15)
+    rep = M.fetch_model(spec, tmp_path / "models", sleep=lambda s: None)
+    assert rep["files"][0]["status"] == "downloaded"
+
+
+def test_disk_check_refuses_before_any_download_when_selected_files_do_not_fit(server, tmp_path, monkeypatch):
+    data = _Handler.files["/repo/resolve/rev/model.bin"]
+    monkeypatch.setattr(M.shutil, "disk_usage", lambda p: _usage(free=10_000))
+    monkeypatch.setattr(M, "file_url", lambda s, p: server + "/repo/resolve/rev/" + p)
+    spec = _spec_files([M.ModelFile("model.bin", size_bytes=len(data))], total=10 ** 15)
+    with pytest.raises(M.FetchError, match="not enough disk"):
+        M.fetch_model(spec, tmp_path / "models", sleep=lambda s: None)
+    assert _Handler.seen_auth == []                    # nothing was downloaded
+
+
+def test_unknown_sizes_are_measured_for_selected_files_only(server, tmp_path, monkeypatch):
+    """A file with no size in the manifest is measured with HEAD; the other files of the repo are not probed."""
+    monkeypatch.setattr(M.shutil, "disk_usage", lambda p: _usage(free=10_000))
+    monkeypatch.setattr(M, "file_url", lambda s, p: server + "/repo/resolve/rev/" + p)
+    spec = _spec_files([M.ModelFile("model.bin")], total=10 ** 15)
+    with pytest.raises(M.FetchError, match="not enough disk"):
+        M.fetch_model(spec, tmp_path / "models", sleep=lambda s: None)
+    assert _Handler.seen_head == ["/repo/resolve/rev/model.bin"]
+    assert _Handler.seen_auth == []
+
+
+def test_reused_files_need_no_disk_space(server, tmp_path, monkeypatch):
+    data = _Handler.files["/repo/resolve/rev/model.bin"]
+    models = tmp_path / "models"
+    dest = models / "t" / "model.bin"
+    dest.parent.mkdir(parents=True)
+    dest.write_bytes(data)
+    checksums = M.load_checksums(models)
+    checksums["t/model.bin"] = {"size": len(data), "sha256": _sha(data)}
+    M.save_checksums(models, checksums)
+    monkeypatch.setattr(M.shutil, "disk_usage", lambda p: _usage(free=0))
+    monkeypatch.setattr(M, "file_url", lambda s, p: server + "/repo/resolve/rev/" + p)
+    rep = M.fetch_model(_spec_files([M.ModelFile("model.bin")], total=10 ** 15), models, sleep=lambda s: None)
+    assert rep["files"][0]["status"] == "reused"
+
+
+def test_unknown_size_file_is_not_charged_the_whole_repo_size(server, tmp_path, monkeypatch):
+    """Bug: a file with no manifest size was charged the repo total (1 PB here) and refused on a 5 MB disk."""
+    monkeypatch.setattr(M.shutil, "disk_usage", lambda p: _usage(free=5_000_000))
+    monkeypatch.setattr(M, "file_url", lambda s, p: server + "/repo/resolve/rev/" + p)
+    rep = M.fetch_model(_spec_files([M.ModelFile("model.bin")], total=10 ** 15), tmp_path / "models",
+                        sleep=lambda s: None)
+    assert rep["files"][0]["status"] == "downloaded"

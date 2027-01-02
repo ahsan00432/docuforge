@@ -174,6 +174,17 @@ def _file_is_valid(dest: Path, expected_size=None, expected_sha256=None) -> bool
     return True
 
 
+def _measure_size(url: str, opener):
+    """Size of one file from a HEAD request (Content-Length or the Hugging Face X-Linked-Size). None if unknown."""
+    req = urllib.request.Request(url, method="HEAD", headers=_headers())
+    try:
+        with opener(req) as resp:
+            value = resp.headers.get("X-Linked-Size") or resp.headers.get("Content-Length")
+    except (urllib.error.URLError, OSError, ValueError):
+        return None
+    return int(value) if value and str(value).isdigit() else None
+
+
 def _get(url: str, range_from: int, opener):
     req = urllib.request.Request(url, headers=_headers(range_from))
     return opener(req)
@@ -254,9 +265,22 @@ def fetch_model(spec: ModelSpec, models_dir: Path = DEFAULT_MODELS_DIR, *, opene
         return (f.size_bytes if f.size_bytes is not None else saved.get("size"),
                 f.sha256 if f.sha256 is not None else saved.get("sha256"))
 
-    missing = [(f, *expected_for(f)) for f in spec.files
-               if not _file_is_valid(target / f.path, *expected_for(f))]
-    need = sum((sz if sz is not None else spec.repo_total_bytes or 0) for _, sz, _ in missing)
+    missing = [f for f in spec.files if not _file_is_valid(target / f.path, *expected_for(f))]
+    # Disk: only the selected files that still have to be downloaded. The repo total is not charged.
+    need, unmeasured = 0, []
+    for f in missing:
+        size, _sha = expected_for(f)
+        if size is None:
+            size = _measure_size(file_url(spec, f.path), opener)
+        if size is None:
+            unmeasured.append(f.path)
+            continue
+        part = target / f.path
+        part = part.with_suffix(part.suffix + ".part")
+        need += max(0, size - (part.stat().st_size if part.exists() else 0))
+    if unmeasured:
+        log(f"  size unknown for {len(unmeasured)} selected file(s): {', '.join(unmeasured)}; "
+            "not counted in the disk check")
     if need:
         check_disk(target, need)
     log(f"model {spec.name}: {spec.repo} @ {spec.revision[:12]} "
