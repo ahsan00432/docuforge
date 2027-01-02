@@ -70,7 +70,7 @@ def test_kaggle_cell_tells_the_user_how_to_continue_after_a_safe_stop(tmp_path, 
     logs = []
     monkeypatch.setattr(K, "log", logs.append)
     monkeypatch.setattr(K, "PROMPT", "idea")
-    monkeypatch.setattr(K, "check_settings", lambda *a: [])
+    monkeypatch.setattr(K, "check_settings", lambda *a, **k: [])
     monkeypatch.setattr(K, "load_secrets", lambda: [])
     monkeypatch.setattr(K, "ensure_repo", lambda *a: "abc123")
     monkeypatch.setattr(K, "prepare_venv", lambda *a, **kw: ("py", "reused", "ok"))

@@ -6,12 +6,13 @@ Secrets: HF_TOKEN is read from Kaggle Secrets (or the environment). It is never 
 """
 
 # ---------------- settings: edit here ----------------
-PROMPT = """"""                 # the documentary idea; empty means the run cannot start
+MODE = "dry-run"               # dry-run: CPU stub run, PROMPT may be empty | run: real run, PROMPT required
+PROMPT = """"""                 # the documentary idea; an empty PROMPT is allowed only in dry-run
 LANGUAGE = "en"                # en | hi | ur
 ASPECT = "16:9"                # 16:9 | 9:16 | 1:1
 GEN_RES = "360p"               # 360p | 480p  (generated footage; recorded in the run log)
 REPO_URL = "https://github.com/ahsan00432/docuforge.git"
-BRANCH = "main"
+BRANCH = "arena/fd353ad5-docuforge"   # the branch this work lives on (not main)
 RESTORE_FROM = ""              # optional: path to an attached previous output (its out/ folder); searched first
 # -----------------------------------------------------
 
@@ -28,6 +29,7 @@ REPO_DIR = Path("/kaggle/working/docuforge")
 VENV_DIR = KAGGLE_TEMP / ".venv"
 MODELS_DIR = KAGGLE_TEMP / "models"
 OUT_DIR = Path("/kaggle/working/out")
+MODES = ("dry-run", "run")
 VALID_RES = ("360p", "480p")
 VALID_LANG = ("en", "hi", "ur")
 VALID_ASPECT = ("16:9", "9:16", "1:1")
@@ -40,10 +42,13 @@ def log(msg: str) -> None:
     print(f"[docuforge] {msg}", flush=True)
 
 
-def check_settings(prompt: str, language: str, aspect: str, gen_res: str) -> list:
+def check_settings(prompt: str, language: str, aspect: str, gen_res: str, mode: str = "run") -> list:
     problems = []
-    if not prompt.strip():
-        problems.append("PROMPT is empty: write the documentary idea at the top of this cell")
+    if mode not in MODES:
+        problems.append(f"MODE must be one of {MODES}, not {mode!r}")
+    if not prompt.strip() and mode != "dry-run":
+        problems.append("PROMPT is empty: write the documentary idea at the top of this cell "
+                        "(an empty PROMPT is allowed only in dry-run)")
     if language not in VALID_LANG:
         problems.append(f"LANGUAGE must be one of {VALID_LANG}, not {language!r}")
     if aspect not in VALID_ASPECT:
@@ -75,7 +80,10 @@ def load_secrets() -> list:
 def ensure_repo(url: str, branch: str, dest: Path) -> str:
     """Clone on the first run; on later runs fetch and reset to the latest branch. Returns the commit."""
     if (dest / ".git").exists():
-        subprocess.run(["git", "-C", str(dest), "fetch", "--depth", "1", "origin", branch], check=True)
+        # An explicit refspec: a clone made for another branch has no origin/<branch> ref yet.
+        subprocess.run(["git", "-C", str(dest), "fetch", "--depth", "1", "origin",
+                        f"+refs/heads/{branch}:refs/remotes/origin/{branch}"], check=True)
+        subprocess.run(["git", "-C", str(dest), "checkout", "-q", "-B", branch, f"origin/{branch}"], check=True)
         subprocess.run(["git", "-C", str(dest), "reset", "--hard", f"origin/{branch}"], check=True)
     else:
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -254,14 +262,15 @@ def resume_model_downloads(models_dir: Path = None, log=log) -> dict:
     return summary
 
 
-def run_pipeline(py: str, repo: Path, prompt: str, language: str, aspect: str, out: Path) -> int:
+def run_pipeline(py: str, repo: Path, prompt: str, language: str, aspect: str, out: Path,
+                 command: str = "run") -> int:
     """Calls run.py with its CLI flags, in the venv. The prompt is passed by file, so multi-line text is safe."""
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     prompt_file = OUT_DIR / "prompt.txt"
     prompt_file.write_text(prompt, encoding="utf-8")
-    cmd = [py, str(repo / "run.py"), "run", "--prompt-file", str(prompt_file),
+    cmd = [py, str(repo / "run.py"), command, "--prompt-file", str(prompt_file),
            "--language", language, "--aspect", aspect, "--out", str(out)]
-    log("running: run.py run --language " + language + " --aspect " + aspect)
+    log(f"running: run.py {command} --language " + language + " --aspect " + aspect)
     env = dict(os.environ)
     if RESTORE_FROM:
         env["RESTORE_FROM"] = RESTORE_FROM          # run.py searches this first, then /kaggle/input
@@ -269,7 +278,7 @@ def run_pipeline(py: str, repo: Path, prompt: str, language: str, aspect: str, o
 
 
 def main() -> int:
-    problems = check_settings(PROMPT, LANGUAGE, ASPECT, GEN_RES)
+    problems = check_settings(PROMPT, LANGUAGE, ASPECT, GEN_RES, MODE)
     if problems:
         for p in problems:
             log("setting error: " + p)
@@ -284,7 +293,9 @@ def main() -> int:
         log("no CUDA GPU visible to torch: this run cannot use the GPU models")
     else:
         log(f"GPU visible: {report['gpu']} ({report['vram_gb']} GB)")
-    rc = run_pipeline(py, REPO_DIR, PROMPT, LANGUAGE, ASPECT, OUT_DIR)
+    log(f"mode: {MODE}")
+    rc = run_pipeline(py, REPO_DIR, PROMPT, LANGUAGE, ASPECT, OUT_DIR,
+                      command="dry-run" if MODE == "dry-run" else "run")
     if rc == 4:
         log("stopped safely before the session limit. Nothing is half-written. Start a new session with this "
             "output attached (set RESTORE_FROM to its folder) and run the cell again to continue.")

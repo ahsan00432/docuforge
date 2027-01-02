@@ -190,3 +190,63 @@ def test_model_resume_uses_temp_models_and_logs_reused_restored_rebuilt(tmp_path
     assert seen["models_dir"] == tmp_path / "temp" / "models"
     joined = " ".join(logs)
     assert "reused" in joined and "resumed" in joined
+
+
+# ---------- Phase 1, item 1: this branch, MODE, empty PROMPT in dry-run ----------
+def test_the_cell_clones_this_branch_and_defaults_to_dry_run():
+    assert K.BRANCH == "arena/fd353ad5-docuforge"
+    assert K.MODE == "dry-run"
+    assert K.MODES == ("dry-run", "run")
+
+
+def test_empty_prompt_is_allowed_in_dry_run_and_refused_in_run():
+    assert K.check_settings("", "en", "16:9", "360p", mode="dry-run") == []
+    probs = K.check_settings("", "en", "16:9", "360p", mode="run")
+    assert any("PROMPT is empty" in p for p in probs)
+
+
+def test_unknown_mode_is_refused():
+    probs = K.check_settings("idea", "en", "16:9", "360p", mode="fast")
+    assert any("MODE" in p for p in probs)
+
+
+def test_dry_run_mode_calls_the_dry_run_command(tmp_path, monkeypatch):
+    calls = []
+
+    class R:
+        returncode = 0
+
+    monkeypatch.setattr(K, "OUT_DIR", tmp_path / "out")
+    monkeypatch.setattr(K.subprocess, "run", lambda cmd, **kw: calls.append(cmd) or R())
+    K.run_pipeline("/venv/bin/python", Path("/repo"), "", "en", "16:9", Path("/o"), command="dry-run")
+    assert calls[0][2] == "dry-run"
+    assert "--prompt-file" in calls[0]
+
+
+def _git(cwd, *args):
+    import subprocess
+    subprocess.run(["git", "-c", "user.email=t@t", "-c", "user.name=t", *args], cwd=cwd, check=True,
+                   capture_output=True)
+
+
+def test_ensure_repo_fetches_a_non_main_branch_and_updates_it(tmp_path):
+    """A clone of main followed by a run for another branch used to fail: origin/<branch> did not exist."""
+    src = tmp_path / "src"
+    src.mkdir()
+    _git(src, "init", "-q", "-b", "main")
+    (src / "a.txt").write_text("main", encoding="utf-8")
+    _git(src, "add", ".")
+    _git(src, "commit", "-q", "-m", "main")
+    _git(src, "checkout", "-q", "-b", "arena/x")
+    (src / "a.txt").write_text("branch 1", encoding="utf-8")
+    _git(src, "commit", "-q", "-am", "branch 1")
+    url = "file://" + str(src)
+    dest = tmp_path / "repo"
+    K.ensure_repo(url, "main", dest)                   # an earlier session cloned main...
+    assert (dest / "a.txt").read_text(encoding="utf-8") == "main"
+    K.ensure_repo(url, "arena/x", dest)                # ...then this session uses the branch
+    assert (dest / "a.txt").read_text(encoding="utf-8") == "branch 1"
+    (src / "a.txt").write_text("branch 2", encoding="utf-8")
+    _git(src, "commit", "-q", "-am", "branch 2")
+    K.ensure_repo(url, "arena/x", dest)                # the second run updates the same clone
+    assert (dest / "a.txt").read_text(encoding="utf-8") == "branch 2"
