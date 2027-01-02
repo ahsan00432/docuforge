@@ -54,11 +54,16 @@ class AsrEngine:
         self.label = f"faster-whisper large-v3-turbo ({settings['device']}, {settings['compute_type']})"
 
 
-def load_whisper(models_dir, language: str, cuda: bool = None, log=print) -> AsrEngine:
-    """Fetch the pinned model and load it. Fallbacks are logged; an unknown language is refused."""
+def load_whisper(models_dir, language: str, cuda: bool = None, log=print, device: str = None) -> AsrEngine:
+    """Fetch the pinned model and load it. Fallbacks are logged; an unknown language is refused.
+    `device` ('cuda:N' or 'cpu') picks the GPU from the pool; `cuda` alone uses GPU 0."""
     spec = spec_by_name("whisper")
     fetch_model(spec, Path(models_dir), log=log)
     model_dir = str(Path(models_dir) / spec.name)
+    index = 0
+    if device is not None:
+        cuda = str(device).startswith("cuda")
+        index = int(str(device).split(":")[1]) if cuda and ":" in str(device) else 0
     if cuda is None:
         cuda = cuda_available()
     settings = gpu.whisper_settings(cuda=cuda, fp16_ok=fp16_ok() if cuda else False, language=language)
@@ -66,14 +71,15 @@ def load_whisper(models_dir, language: str, cuda: bool = None, log=print) -> Asr
         log(f"[speech check] {w}")
     fw = _import_faster_whisper()
     try:
-        model = fw.WhisperModel(model_dir, device=settings["device"], compute_type=settings["compute_type"])
+        model = fw.WhisperModel(model_dir, device=settings["device"], device_index=index,
+                                compute_type=settings["compute_type"])
     except (ValueError, RuntimeError) as e:
         if settings["device"] != "cuda" or settings["compute_type"] == "int8_float16":
             raise AsrError(f"Whisper did not load on {settings['device']}: {e}") from e
         msg = "float16 failed to load on CUDA: using int8_float16 for Whisper"
         settings = dict(settings, compute_type="int8_float16", warnings=settings["warnings"] + [msg])
         log(f"[speech check] {msg}")
-        model = fw.WhisperModel(model_dir, device="cuda", compute_type="int8_float16")
+        model = fw.WhisperModel(model_dir, device="cuda", device_index=index, compute_type="int8_float16")
     return AsrEngine(model, settings)
 
 

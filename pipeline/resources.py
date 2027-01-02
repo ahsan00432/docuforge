@@ -1,6 +1,7 @@
 """Preflight, calibration, time budget, and the OOM/error recovery ladder (spec section 4)."""
 import os
 import shutil
+import subprocess
 from pathlib import Path
 
 import psutil
@@ -110,3 +111,38 @@ def run_with_ladder(job, log=print, max_attempts=10):
         rung = ladder[i]
         log(f"attempt {attempt} failed ({kind}); next rung: {rung}")
     return None, "needs_review"
+
+
+def parse_nvidia_smi(text: str) -> dict:
+    """{gpu index: (used MB, total MB)} from `nvidia-smi --query-gpu=index,memory.used,memory.total --format=csv,noheader,nounits`."""
+    out = {}
+    for line in text.splitlines():
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) == 3 and all(p.isdigit() for p in parts):
+            out[int(parts[0])] = (int(parts[1]), int(parts[2]))
+    return out
+
+
+def gpu_memory() -> dict:
+    """VRAM per GPU from nvidia-smi. Empty when there is no NVIDIA driver (CPU host)."""
+    try:
+        res = subprocess.run(["nvidia-smi", "--query-gpu=index,memory.used,memory.total",
+                              "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=20,
+                             check=False)
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    return parse_nvidia_smi(res.stdout or "")
+
+
+def vram_line(device: str) -> str:
+    """Text for the log: the VRAM in use on a device such as 'cuda:1'."""
+    if not str(device).startswith("cuda"):
+        return "VRAM not used (CPU)"
+    mem = gpu_memory()
+    if not mem:
+        return "VRAM not reported (no NVIDIA driver)"
+    index = int(str(device).split(":")[1]) if ":" in str(device) else 0
+    if index not in mem:
+        return f"VRAM {device}: not reported"
+    used, total = mem[index]
+    return f"VRAM {device}: {used}/{total} MB used"

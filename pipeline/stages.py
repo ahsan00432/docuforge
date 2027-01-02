@@ -65,6 +65,7 @@ class Ctx:
     models_dir: Path = None                        # model files (model_fetch); default: model_fetch.default_models_dir()
     tts_factory: object = None                     # test seam: f(models_dir, device, log) -> engine; default Kokoro
     asr_factory: object = None                     # test seam: f(models_dir, language, log) -> engine; default Whisper
+    gpu_pool: object = None                        # gpu.GpuPool; default: one slot per detected GPU (or CPU)
 
     def p(self, *parts) -> Path:
         return self.bundle.joinpath(*parts)
@@ -594,28 +595,29 @@ def load_recording(path: Path) -> np.ndarray:
 TTS_VERSION = "tts-kokoro-v1"   # bump when the real narration path changes what a take is
 
 
-def _device_for_tts() -> str:
-    from .resources import detect_gpus
-    return "cuda" if detect_gpus() > 0 else "cpu"
+def _gpu_pool(ctx: Ctx):
+    from . import gpu
+    from .resources import detect_gpus, vram_line
+    if ctx.gpu_pool is not None:
+        return ctx.gpu_pool
+    return gpu.GpuPool(gpu.devices_for(detect_gpus()), log=ctx.log, vram=vram_line)
 
 
-def _kokoro_take(ctx: Ctx, line_id, speech, idx, tts, seed_base, lang_code, keep):
+def _kokoro_take(ctx: Ctx, line_id, speech, idx, tts, seed_base, lang_code, keep, pool):
     """A real English take, in two phases so that one heavy model is on the GPU at a time: Kokoro makes every
     attempt and is unloaded; then faster-whisper (large-v3-turbo) checks each attempt and is unloaded."""
     from . import asr as engines_asr
     from . import tts as engines_tts
-    from .gpu import GpuError, HeavyModels
+    from .gpu import GpuError
     factory = ctx.tts_factory or engines_tts.load_kokoro
     asr_make = ctx.asr_factory or engines_asr.load_whisper
     models_dir = ctx.models_dir or M.default_models_dir()
-    device = _device_for_tts()
-    heavy = HeavyModels()
     try:
-        with heavy.use("kokoro", load=lambda: factory(models_dir, device, ctx.log),
-                       unload=engines_tts.unload_engine) as eng:
+        with pool.use("kokoro", load=lambda dev: factory(models_dir, dev, ctx.log),
+                      unload=engines_tts.unload_engine) as (_dev, eng):
             takes = [eng.synth(speech, speed=engines_tts.attempt_speed(a)) for a in range(1, tts["max_attempts"] + 1)]
-        with heavy.use("whisper", load=lambda: asr_make(models_dir, lang_code, log=ctx.log),
-                       unload=engines_asr.unload_whisper) as recognizer:
+        with pool.use("whisper", load=lambda dev: asr_make(models_dir, lang_code, log=ctx.log, device=dev),
+                      unload=engines_asr.unload_whisper) as (_dev2, recognizer):
             wav, take = best_take(line_id, speech, idx, tts, seed_base, lang_code, keep=keep,
                                   synth=lambda text, seed, attempt: takes[attempt - 1],
                                   recognize=lambda wav_, attempt, lid: engines_asr.transcribe_words(
@@ -633,6 +635,7 @@ def s03_narration(ctx: Ctx, script: dict):
     lang = languages.profile(ctx_language(ctx))
     rec_dir = ctx.recordings_dir or RECORDINGS_DIR
     results, used_stub, used_kokoro = {}, False, False
+    pool = _gpu_pool(ctx) if not ctx.dry_run else None
     for idx, ln in enumerate(script["lines"]):
         speech = qa.normalize_for_speech(ln["text"], lang.code)
         out = ctx.p("media", "audio", "narration", f"{ln['id']}.wav")
@@ -650,7 +653,7 @@ def s03_narration(ctx: Ctx, script: dict):
                         "note": "user recording; no ASR check was run on it"}
             elif source == "kokoro":
                 kept = []
-                wav, take = _kokoro_take(ctx, ln["id"], speech, idx, tts, seed_base, lang.code, kept)
+                wav, take = _kokoro_take(ctx, ln["id"], speech, idx, tts, seed_base, lang.code, kept, pool)
                 take["source"] = "kokoro"
                 for w in take.get("asr_warnings", []):
                     ctx.flag("narration", f"{ln['id']}: {w}")

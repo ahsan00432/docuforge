@@ -70,3 +70,51 @@ class HeavyModels:
                 self.loaded = None
                 self.history.append(("unload", name))
                 gc.collect()
+
+
+def devices_for(n_gpus: int) -> list:
+    """Device names for a host: one CUDA device per GPU, or the single CPU slot when there is no GPU."""
+    if n_gpus <= 0:
+        return ["cpu"]
+    return [f"cuda:{i}" for i in range(n_gpus)]
+
+
+class GpuPool:
+    """One heavy-model slot per device. A model is placed on a free device; a device that holds a model is never
+    given a second one. Each load and unload is logged with the device's VRAM (`vram(device)` returns text or None).
+    Pipeline stages run one after another, so on a single GPU the model is unloaded before the next one loads."""
+
+    def __init__(self, devices=("cpu",), log=print, vram=None):
+        self.devices = list(devices)
+        self.slots = {d: HeavyModels() for d in self.devices}
+        self.log = log
+        self.vram = vram
+
+    def _busy(self, device):
+        return self.slots[device].loaded is not None
+
+    def _note(self, name, device, what):
+        extra = self.vram(device) if self.vram else None
+        self.log(f"[gpu] {name} on {device}: {what}" + (f"; {extra}" if extra else ""))
+
+    @contextmanager
+    def use(self, name, load, unload):
+        free = [d for d in self.devices if not self._busy(d)]
+        if not free:
+            held = ", ".join(f"{d} ({self.slots[d].loaded})" for d in self.devices)
+            raise GpuError(f"no free device for {name}: {held} already hold a heavy model")
+        device = free[0]
+
+        def loader():
+            self._note(name, device, "loading")
+            return load(device)
+
+        def unloader(model):
+            try:
+                unload(model)
+            finally:
+                self._note(name, device, "unloaded")
+
+        with self.slots[device].use(name, load=loader, unload=unloader) as model:
+            self._note(name, device, "loaded")
+            yield device, model
