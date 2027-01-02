@@ -103,3 +103,26 @@ def test_a_missing_package_or_failed_download_is_reported_not_crashed(monkeypatc
     assert G.main(["--models-dir", str(tmp_path)]) == 2
     assert "not installed" in capsys.readouterr().out
     assert model_fetch  # imported for the type check above
+
+
+def test_the_kokoro_take_is_saved_as_a_48k_wav_and_the_path_is_in_the_result(tmp_path):
+    import soundfile as sf
+    wav_path = tmp_path / "out" / "gpu_smoke_kokoro.wav"
+    events = []
+    pool = gpu.GpuPool(["cuda:0"], log=lambda *_: None)
+    result = G.run(tmp_path / "models", out=lambda *_: None, pool=pool,
+                   tts_load=lambda md, d, log=print: FakeEngine(events),
+                   asr_load=lambda md, lang, log=print, device=None: FakeRecognizer(events, G.TEXT.split()),
+                   unload_tts=lambda e: None, unload_asr=lambda e: None, wav_out=wav_path)
+    info = sf.info(wav_path)
+    assert info.samplerate == 48000 and info.channels == 1
+    assert abs(info.duration - result["wav_seconds"]) < 0.01
+    assert result["wav"] == str(wav_path)
+    assert (wav_path.parent / "gpu_smoke_result.json").exists()
+
+
+def test_the_default_output_is_the_kaggle_output_folder_when_it_exists(tmp_path, monkeypatch):
+    monkeypatch.setattr(G, "KAGGLE_OUT", tmp_path)
+    assert G.default_wav_path() == tmp_path / "gpu_smoke_kokoro.wav"
+    monkeypatch.setattr(G, "KAGGLE_OUT", tmp_path / "missing")
+    assert G.default_wav_path().parent == ROOT / ".cache" / "gpu_smoke"
