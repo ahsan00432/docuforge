@@ -338,6 +338,9 @@ def s01_research(ctx: Ctx):
             rejected.append(c["id"])
     if rejected:
         ctx.flag("research", f"rejected claims with no source: {rejected}")
+    placeholders = [c["id"] for c in accepted.values() if str(c.get("source", "")).startswith("DRY-RUN PLACEHOLDER")]
+    if placeholders:
+        ctx.flag("research", f"placeholder facts (no source was supplied): {placeholders}; not real facts")
     disputed = [c["id"] for c in accepted.values() if c.get("status") == "disputed"]
     if disputed:
         ctx.flag("research", f"disputed claims must not be stated as settled fact: {disputed}")

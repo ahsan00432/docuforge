@@ -37,6 +37,8 @@ PROMPT = ""            # documentary idea, may be multi-line
 LANGUAGE = None        # "en" | "hi" | "ur"
 SOURCES = []           # files or URLs
 LENGTH_MINUTES = None
+SAMPLE = None         # "pump" | "lighthouse": which fixture set a dry run uses (its facts are placeholders)
+GEN_RES = None        # "360p" | "480p": resolution of the generated footage; empty = 360p
 ASPECT = None         # "16:9" | "9:16" | "1:1"; empty = use config.yaml (default 16:9)
 RESTORE_FROM = None   # optional: folder holding a previous out/ (e.g. an attached Kaggle output); searched first
 MAX_HOURS = 11.0      # stop safely before the session limit (Kaggle GPU sessions end at 12 h)
@@ -45,6 +47,9 @@ MAX_HOURS = 11.0      # stop safely before the session limit (Kaggle GPU session
 # Empty values ("", None, []) do not override the next level down.
 
 LANGUAGES = ("en", "hi", "ur")
+SAMPLES = ("pump", "lighthouse")
+GEN_RES_CHOICES = ("360p", "480p")
+DEFAULT_GEN_RES = "360p"
 SESSION_START = time.monotonic()   # this session's start; MAX_HOURS is counted from here
 STOP_MARGIN_SEC = 15 * 60          # no new item starts inside this margin before the limit
 STOPPED_EXIT = 4                   # exit code: stopped safely before the limit; run again to continue
@@ -93,6 +98,15 @@ def _empty(v) -> bool:
     return v is None or v == "" or v == []
 
 
+def fixtures_for_sample(sample):
+    """Fixture folder for a dry run. 'pump' has its own set; 'lighthouse' and no sample use the default set."""
+    if sample in (None, "", "lighthouse"):
+        return ROOT / "fixtures"
+    if sample == "pump":
+        return ROOT / "fixtures" / "pump"
+    raise ValueError(f"sample {sample!r} is not known; use one of: {', '.join(SAMPLES)}")
+
+
 def resolve_settings(cli: dict, block: dict, cfg: dict) -> dict:
     """Effective settings with the level each value came from: command line > block > config.yaml."""
     origin = {}
@@ -110,11 +124,13 @@ def resolve_settings(cli: dict, block: dict, cfg: dict) -> dict:
         prompt_text = Path(cli["prompt_file"]).read_text(encoding="utf-8").strip()
     prompt = pick("prompt", cli.get("prompt") or prompt_text, block.get("PROMPT"), None, "")
     language = pick("language", cli.get("language"), block.get("LANGUAGE"), cfg.get("language"), None)
-    sources = pick("sources", None, block.get("SOURCES"), cfg.get("sources"), [])
-    length = pick("length_minutes", None, block.get("LENGTH_MINUTES"), cfg.get("length_minutes"), None)
+    sources = pick("sources", cli.get("sources"), block.get("SOURCES"), cfg.get("sources"), [])
+    length = pick("length_minutes", cli.get("length"), block.get("LENGTH_MINUTES"), cfg.get("length_minutes"), None)
     aspect = pick("aspect", cli.get("aspect"), block.get("ASPECT"), cfg.get("aspect"), DEFAULT_ASPECT)
+    gen_res = pick("gen_res", cli.get("gen_res"), block.get("GEN_RES"), cfg.get("gen_res"), DEFAULT_GEN_RES)
+    sample = pick("sample", cli.get("sample"), block.get("SAMPLE"), None, None)
     return {"prompt": prompt, "language": language, "sources": list(sources), "length_minutes": length,
-            "aspect": aspect, "origin": origin}
+            "aspect": aspect, "gen_res": gen_res, "sample": sample, "origin": origin}
 
 
 def check_settings(s: dict) -> list:
@@ -127,6 +143,10 @@ def check_settings(s: dict) -> list:
         errors.append(f"length_minutes must be a positive number of minutes, got {length!r}")
     if s["aspect"] not in ASPECTS:
         errors.append(f"aspect '{s['aspect']}' is not valid; use one of: {', '.join(ASPECTS)}")
+    if s.get("gen_res") not in GEN_RES_CHOICES:
+        errors.append(f"gen_res '{s.get('gen_res')}' is not valid; use one of: {', '.join(GEN_RES_CHOICES)}")
+    if s.get("sample") not in (None, *SAMPLES):
+        errors.append(f"sample '{s.get('sample')}' is not valid; use one of: {', '.join(SAMPLES)}")
     for src in s["sources"]:
         if not str(src).startswith(("http://", "https://")) and not Path(src).exists():
             errors.append(f"source not found: {src}")
@@ -142,7 +162,9 @@ def describe_settings(s: dict) -> list:
              f"  sources: {len(s['sources'])} ({o['sources']})",
              f"  length_minutes: {s['length_minutes'] if s['length_minutes'] is not None else '(not set)'} "
              f"({o['length_minutes']})",
-             f"  aspect: {s['aspect']} ({o['aspect']})"]
+             f"  aspect: {s['aspect']} ({o['aspect']})",
+             f"  gen_res: {s.get('gen_res')} ({o.get('gen_res', 'default')})",
+             f"  sample: {s.get('sample') or '(none)'} ({o.get('sample', 'default')})"]
     if s["prompt"]:
         lines.append("  warning: PROMPT is not yet used; the script is the built-in fixture in this build")
     return lines
@@ -152,7 +174,7 @@ def record_settings(manifest, s: dict):
     """Write the effective settings into the manifest. The prompt itself is stored only as a hash."""
     manifest.data["settings"] = {
         "language": s["language"], "sources": list(s["sources"]), "length_minutes": s["length_minutes"],
-        "aspect": s["aspect"],
+        "aspect": s["aspect"], "gen_res": s.get("gen_res"), "sample": s.get("sample"),
         "prompt_sha256": hashlib.sha256(s["prompt"].encode("utf-8")).hexdigest() if s["prompt"] else "",
         "prompt_chars": len(s["prompt"]), "origin": dict(s["origin"]),
     }
@@ -249,7 +271,7 @@ def cmd_dry_run(args, cfg, bundle, temp, out, settings) -> int:
     manifest.deadline = session_deadline()
     line, _info = R.resume_line(manifest, restored=getattr(args, "restored", 0))
     log(line)
-    ctx = S.Ctx(bundle=bundle, temp=temp, cfg=cfg, manifest=manifest, fixtures=ROOT / "fixtures",
+    ctx = S.Ctx(bundle=bundle, temp=temp, cfg=cfg, manifest=manifest, fixtures=fixtures_for_sample(settings["sample"]),
                 dry_run=True, auto_approve=True, log=log, settings=settings)
     t0 = time.time()
     try:
@@ -306,6 +328,10 @@ def build_parser():
     ap.add_argument("--prompt-file", help="read the documentary idea from a text file")
     ap.add_argument("--language", choices=list(LANGUAGES), help="en | hi | ur (overrides LANGUAGE in run.py)")
     ap.add_argument("--aspect", choices=list(ASPECTS), help="16:9 | 9:16 | 1:1 (overrides ASPECT in run.py)")
+    ap.add_argument("--sample", choices=list(SAMPLES), help="pump | lighthouse: dry-run fixture set (placeholder facts)")
+    ap.add_argument("--sources", nargs="+", help="files or URLs the facts come from (overrides SOURCES in run.py)")
+    ap.add_argument("--length", type=float, help="length in minutes (overrides LENGTH_MINUTES in run.py)")
+    ap.add_argument("--gen-res", choices=list(GEN_RES_CHOICES), help="360p | 480p generated footage (overrides GEN_RES)")
     return ap
 
 
@@ -315,9 +341,11 @@ def main(argv=None) -> int:
 
     cfg = yaml.safe_load((ROOT / "config.yaml").read_text(encoding="utf-8"))
     settings = resolve_settings({"prompt": args.prompt, "prompt_file": args.prompt_file, "language": args.language,
-                                 "aspect": args.aspect},
+                                 "aspect": args.aspect, "sample": args.sample, "sources": args.sources,
+                                 "length": args.length, "gen_res": args.gen_res},
                                 {"PROMPT": PROMPT, "LANGUAGE": LANGUAGE, "SOURCES": SOURCES,
-                                 "LENGTH_MINUTES": LENGTH_MINUTES, "ASPECT": ASPECT}, cfg)
+                                 "LENGTH_MINUTES": LENGTH_MINUTES, "ASPECT": ASPECT, "GEN_RES": GEN_RES,
+                                 "SAMPLE": SAMPLE}, cfg)
     problems = check_settings(settings)
     if problems:
         for p in problems:
@@ -332,6 +360,7 @@ def main(argv=None) -> int:
     cfg["sources"] = settings["sources"]
     cfg["length_minutes"] = settings["length_minutes"]
     cfg["aspect"] = settings["aspect"]
+    cfg["gen_res"] = settings["gen_res"]
     cfg["delivery"] = list(frame_size(settings["aspect"]))   # the frame size follows the aspect ratio
     out = Path(args.out) if args.out else default_out()
     restore_lines = []

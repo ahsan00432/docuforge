@@ -14,8 +14,12 @@ GEN_RES = "360p"               # 360p | 480p  (generated footage; recorded in th
 REPO_URL = "https://github.com/ahsan00432/docuforge.git"
 BRANCH = "arena/fd353ad5-docuforge"   # the branch this work lives on (not main)
 RESTORE_FROM = ""              # optional: path to an attached previous output (its out/ folder); searched first
+SAMPLE = ""                    # dry-run fixture set: "" | "pump" | "lighthouse" (placeholder facts, no sources)
+SOURCES = []                   # files or URLs the facts come from (paths inside the session)
+LENGTH_MINUTES = None          # length in minutes; None = config.yaml
 # -----------------------------------------------------
 
+import argparse
 import hashlib
 import json
 import os
@@ -30,6 +34,7 @@ VENV_DIR = KAGGLE_TEMP / ".venv"
 MODELS_DIR = KAGGLE_TEMP / "models"
 OUT_DIR = Path("/kaggle/working/out")
 MODES = ("dry-run", "run")
+SAMPLES = ("pump", "lighthouse")
 VALID_RES = ("360p", "480p")
 VALID_LANG = ("en", "hi", "ur")
 VALID_ASPECT = ("16:9", "9:16", "1:1")
@@ -42,8 +47,13 @@ def log(msg: str) -> None:
     print(f"[docuforge] {msg}", flush=True)
 
 
-def check_settings(prompt: str, language: str, aspect: str, gen_res: str, mode: str = "run") -> list:
+def check_settings(prompt: str, language: str, aspect: str, gen_res: str, mode: str = "run",
+                   sample: str = "", length=None) -> list:
     problems = []
+    if sample not in ("", *SAMPLES):
+        problems.append(f"SAMPLE must be empty or one of {SAMPLES}, not {sample!r}")
+    if length is not None and (isinstance(length, bool) or not isinstance(length, (int, float)) or length <= 0):
+        problems.append(f"LENGTH_MINUTES must be a positive number of minutes, not {length!r}")
     if mode not in MODES:
         problems.append(f"MODE must be one of {MODES}, not {mode!r}")
     if not prompt.strip() and mode != "dry-run":
@@ -262,14 +272,38 @@ def resume_model_downloads(models_dir: Path = None, log=log) -> dict:
     return summary
 
 
+def parse_cli(argv) -> dict:
+    """Command-line overrides for the settings block. Only the four settings the block names; None = not given."""
+    ap = argparse.ArgumentParser(description="DocuForge Kaggle cell: optional overrides of the settings block.")
+    ap.add_argument("--sample", choices=list(SAMPLES), default=None, help="pump | lighthouse (dry-run fixtures)")
+    ap.add_argument("--sources", nargs="*", default=None, help="files or URLs the facts come from")
+    ap.add_argument("--length", type=float, default=None, help="length in minutes")
+    ap.add_argument("--gen-res", choices=list(VALID_RES), default=None, help="360p | 480p generated footage")
+    return vars(ap.parse_args(list(argv)))
+
+
+def run_flags(sample: str, sources, length, gen_res: str) -> list:
+    """The run.py flags for the four settings, in the order run.py expects them."""
+    flags = []
+    if sample:
+        flags += ["--sample", sample]
+    if sources:
+        flags += ["--sources", *[str(x) for x in sources]]
+    if length is not None:
+        flags += ["--length", str(length)]
+    if gen_res:
+        flags += ["--gen-res", gen_res]
+    return flags
+
+
 def run_pipeline(py: str, repo: Path, prompt: str, language: str, aspect: str, out: Path,
-                 command: str = "run") -> int:
+                 command: str = "run", extra_args=()) -> int:
     """Calls run.py with its CLI flags, in the venv. The prompt is passed by file, so multi-line text is safe."""
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     prompt_file = OUT_DIR / "prompt.txt"
     prompt_file.write_text(prompt, encoding="utf-8")
     cmd = [py, str(repo / "run.py"), command, "--prompt-file", str(prompt_file),
-           "--language", language, "--aspect", aspect, "--out", str(out)]
+           "--language", language, "--aspect", aspect, "--out", str(out), *extra_args]
     log(f"running: run.py {command} --language " + language + " --aspect " + aspect)
     env = dict(os.environ)
     if RESTORE_FROM:
@@ -277,8 +311,14 @@ def run_pipeline(py: str, repo: Path, prompt: str, language: str, aspect: str, o
     return subprocess.run(cmd, cwd=str(repo), env=env).returncode
 
 
-def main() -> int:
-    problems = check_settings(PROMPT, LANGUAGE, ASPECT, GEN_RES, MODE)
+def main(argv=None) -> int:
+    """argv: command-line overrides (--sample, --sources, --length, --gen-res). A notebook cell passes none."""
+    cli = parse_cli(argv or [])
+    sample = cli["sample"] if cli["sample"] is not None else SAMPLE
+    sources = cli["sources"] if cli["sources"] is not None else SOURCES
+    length = cli["length"] if cli["length"] is not None else LENGTH_MINUTES
+    gen_res = cli["gen_res"] if cli["gen_res"] is not None else GEN_RES
+    problems = check_settings(PROMPT, LANGUAGE, ASPECT, gen_res, MODE, sample=sample, length=length)
     if problems:
         for p in problems:
             log("setting error: " + p)
@@ -295,7 +335,8 @@ def main() -> int:
         log(f"GPU visible: {report['gpu']} ({report['vram_gb']} GB)")
     log(f"mode: {MODE}")
     rc = run_pipeline(py, REPO_DIR, PROMPT, LANGUAGE, ASPECT, OUT_DIR,
-                      command="dry-run" if MODE == "dry-run" else "run")
+                      command="dry-run" if MODE == "dry-run" else "run",
+                      extra_args=run_flags(sample, sources, length, gen_res))
     if rc == 4:
         log("stopped safely before the session limit. Nothing is half-written. Start a new session with this "
             "output attached (set RESTORE_FROM to its folder) and run the cell again to continue.")
@@ -303,4 +344,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))
