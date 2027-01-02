@@ -23,9 +23,10 @@ CLAIMS = {
 CHAPTERS = [{"id": "C1", "title": "Lifting"}, {"id": "C2", "title": "Driving"}]
 
 
-def _line(lid, text, claims=("C001",), chapter="C1", reconstruction=False, scene=None):
+def _line(lid, text, claims=("C001",), chapter="C1", reconstruction=False, scene=None, role="step"):
     ln = {"id": lid, "chapter": chapter, "text": text, "claim_ids": list(claims), "mood": "plain",
-          "visual_idea": "water rising", "is_reconstruction": reconstruction}
+          "visual_idea": "water rising", "is_reconstruction": reconstruction, "role": role,
+          "is_framing": role in llm.FRAMING_ROLES}
     if scene is not None:
         ln["scene"] = scene
     return ln
@@ -35,7 +36,11 @@ GOOD_SCENE = {"kind": "flow", "idea": "Water moves from the well to the tank.", 
 
 
 def _script(lines):
-    return {"title": "Pumps", "chapters": CHAPTERS, "lines": lines}
+    """The lines, inside a hook and an ending (a script must open and close with framing lines)."""
+    hook = _line("H01", "Every day, millions of people turn on a tap and water flows.", claims=(),
+                 role="hook")
+    end = _line("E01", "So the next time water flows from a tap, think of the pump.", claims=(), role="ending")
+    return {"title": "Pumps", "chapters": CHAPTERS, "lines": [hook] + lines + [end]}
 
 
 def _gen(*outputs):
@@ -70,8 +75,10 @@ def test_a_line_that_states_a_number_not_in_its_claims_is_rejected():
 
 
 def test_a_number_written_as_digits_matches_the_claim_in_any_script():
-    claims = {"C1": {"id": "C1", "claim": "It was built in 1868.", "quote": "It was built in 1868."}}
-    assert llm.support_problems(_line("L01", "It was built in 1868.", claims=("C1",)), claims, "en") == []
+    claims = {"C1": {"id": "C1", "claim": "The pump was built in 1868 by the works.",
+                     "quote": "The pump was built in 1868 by the works."}}
+    assert llm.support_problems(_line("L01", "The pump was built in 1868 by the works.", claims=("C1",)),
+                                claims, "en") == []
 
 
 def test_a_name_that_is_not_in_the_claims_is_rejected():
@@ -82,8 +89,9 @@ def test_a_name_that_is_not_in_the_claims_is_rejected():
 
 
 def test_a_line_with_no_claim_is_rejected_unless_it_is_marked_as_a_reconstruction():
-    assert llm.support_problems(_line("L01", "Water feels cold.", claims=()), CLAIMS, "en")
-    assert llm.support_problems(_line("L01", "Water feels cold.", claims=(), reconstruction=True), CLAIMS, "en") == []
+    assert llm.support_problems(_line("L01", "Water in the well feels very cold today.", claims=()), CLAIMS, "en")
+    assert llm.support_problems(_line("L01", "Water in the well feels very cold today.", claims=(),
+                                      reconstruction=True), CLAIMS, "en") == []
 
 
 def test_a_line_citing_an_unknown_claim_is_rejected():
@@ -94,7 +102,8 @@ def test_a_line_citing_an_unknown_claim_is_rejected():
 def test_an_invalid_scene_does_not_reject_the_narration_line():
     """Changed by request (Kaggle): a bad scene is dropped and flagged; the narration stays."""
     bad = dict(GOOD_SCENE, idea="")
-    assert llm.support_problems(_line("L01", "A water pump moves water.", scene=bad), CLAIMS, "en") == []
+    assert llm.support_problems(_line("L01", "A water pump moves water from a low place.", scene=bad),
+                                CLAIMS, "en") == []
 
 
 def test_a_bad_scene_is_reported_by_scene_problems_with_the_engine_reason():
@@ -114,9 +123,9 @@ def test_a_scene_without_a_kind_is_dropped_not_fatal():
 
 
 def test_a_hindi_line_is_checked_for_numbers_only():
-    claims = {"C1": {"id": "C1", "claim": "यह पंप १८६८ में बना।", "quote": "यह पंप १८६८ में बना।"}}
-    assert llm.support_problems(_line("L01", "यह पंप 1868 में बना।", claims=("C1",)), claims, "hi") == []
-    reasons = llm.support_problems(_line("L01", "यह पंप 1900 में बना।", claims=("C1",)), claims, "hi")
+    claims = {"C1": {"id": "C1", "claim": "यह पंप १८६८ में पहली बार बना था।", "quote": "यह पंप १८६८ में पहली बार बना था।"}}
+    assert llm.support_problems(_line("L01", "यह पंप 1868 में पहली बार बना था।", claims=("C1",)), claims, "hi") == []
+    reasons = llm.support_problems(_line("L01", "यह पंप 1900 में पहली बार बना था।", claims=("C1",)), claims, "hi")
     assert any("1900" in r for r in reasons)
 
 
@@ -167,7 +176,7 @@ def test_a_good_script_is_accepted_on_the_first_answer():
                     _line("L02", "The first pump was built in 1868 by Henry Ross.", claims=("C002",), chapter="C2")])
     gen = _gen(json.dumps(good))
     script, attempts = llm.write_script("x", "en", CLAIMS, CHAPTERS, gen, max_attempts=3)
-    assert [ln["id"] for ln in script["lines"]] == ["L01", "L02"]
+    assert [ln["id"] for ln in script["lines"][1:-1]] == ["L01", "L02"]
     assert len(gen.prompts) == 1 and len(attempts) == 1 and attempts[0]["rejected"] == []
 
 
@@ -176,7 +185,7 @@ def test_a_rejected_line_is_sent_back_with_its_reason_and_the_retry_is_accepted(
     good = _script([_line("L01", "A water pump moves water from a low place to a high place.")])
     gen = _gen(json.dumps(bad), json.dumps(good))
     script, attempts = llm.write_script("x", "en", CLAIMS, CHAPTERS, gen, max_attempts=3)
-    assert script["lines"][0]["text"].startswith("A water pump")
+    assert script["lines"][1]["text"].startswith("A water pump")
     assert len(gen.prompts) == 2 and "1900" in gen.prompts[1] and "L01" in gen.prompts[1]
     assert attempts[0]["rejected"][0]["id"] == "L01"
 
@@ -194,8 +203,8 @@ def test_an_invalid_scene_is_dropped_with_a_reason_and_the_narration_is_kept():
                          scene={"kind": None, "idea": "Water moves.", "stages": ["A"]})])
     gen = _gen(json.dumps(bad))
     script, attempts = llm.write_script("x", "en", CLAIMS, CHAPTERS, gen, max_attempts=1)
-    assert script["lines"][0]["text"].startswith("A water pump")
-    assert script["lines"][0]["scene"] is None
+    assert script["lines"][1]["text"].startswith("A water pump")
+    assert script["lines"][1]["scene"] is None
     dropped = attempts[0]["dropped_scenes"]
     assert dropped[0]["id"] == "L01" and "kind" in dropped[0]["reason"]
     assert len(gen.prompts) == 1                       # no retry was needed

@@ -34,12 +34,18 @@ class FakeEngine:
 
 def _good_script(cfg_chapters):
     chapters = [{"id": f"C{i}", "title": f"Part {i}"} for i in range(1, cfg_chapters + 1)]
+    def line(lid, text, role, claims=(), **extra):
+        d = {"id": lid, "chapter": "C1", "text": text, "claim_ids": list(claims), "mood": "plain",
+             "visual_idea": "water rising", "is_reconstruction": False, "role": role,
+             "is_framing": role in ("hook", "transition", "ending")}
+        d.update(extra)
+        return d
     return {"title": "Pumps", "chapters": chapters, "lines": [
-        {"id": "L01", "chapter": "C1", "text": "A water pump moves water from a low place to a high place.",
-         "claim_ids": ["C001"], "mood": "plain", "visual_idea": "water rising", "is_reconstruction": False,
-         "scene": {"kind": "flow", "idea": "Water moves from the well to the tank.", "stages": ["Well", "Pump", "Tank"]}},
-        {"id": "L02", "chapter": "C1", "text": "The first pump was built in 1868 by Henry Ross.",
-         "claim_ids": ["C002"], "mood": "plain", "visual_idea": "an old workshop", "is_reconstruction": False},
+        line("L01", "Every day, millions of people turn on a tap and water flows.", "hook"),
+        line("L02", "A water pump moves water from a low place to a high place.", "context", ["C001"],
+             scene={"kind": "flow", "idea": "Water moves from the well to the tank.", "stages": ["Well", "Pump", "Tank"]}),
+        line("L03", "The first pump was built in 1868 by Henry Ross.", "step", ["C002"], visual_idea="an old workshop"),
+        line("L04", "So the next time water flows from a tap, think of the pump.", "ending"),
     ]}
 
 
@@ -66,9 +72,9 @@ def test_a_real_run_writes_the_script_from_the_llm_and_records_every_attempt(tmp
 
     ctx = _ctx(tmp_path, dry_run=False, factory=factory)
     script = S.s02_script(ctx, CLAIMS)
-    assert [ln["id"] for ln in script["lines"]] == ["L01", "L02"]
+    assert [ln["id"] for ln in script["lines"]] == ["L01", "L02", "L03", "L04"]
     saved = json.loads((ctx.bundle / "docs" / "script.json").read_text(encoding="utf-8"))
-    assert saved["lines"][1]["claim_ids"] == ["C002"]
+    assert saved["lines"][2]["claim_ids"] == ["C002"]
     attempts = json.loads((ctx.bundle / "docs" / "script_attempts.json").read_text(encoding="utf-8"))
     assert attempts["model"].startswith("Qwen") or attempts["model"] == "llm"
     assert attempts["attempts"][0]["rejected"] == []
@@ -117,10 +123,10 @@ def test_a_refused_script_keeps_every_refused_attempt_in_the_log(tmp_path):
 def test_a_dropped_scene_is_flagged_in_the_run_not_silent(tmp_path):
     cfg_chapters = yaml.safe_load((ROOT / "config.yaml").read_text(encoding="utf-8"))["chapters"]
     script = _good_script(cfg_chapters)
-    script["lines"][0]["scene"] = {"idea": "Water moves.", "stages": ["A", "B"]}      # no kind
+    script["lines"][1]["scene"] = {"idea": "Water moves.", "stages": ["A", "B"]}      # no kind
     answer = json.dumps(script)
     ctx = _ctx(tmp_path, dry_run=False, factory=lambda m, d, log=print: FakeEngine([answer], []))
     out = S.s02_script(ctx, CLAIMS)
-    assert [ln["id"] for ln in out["lines"]] == ["L01", "L02"]
-    assert out["lines"][0]["scene"] is None
-    assert any(stage == "script" and "L01" in msg and "scene" in msg for stage, msg in ctx.flags)
+    assert [ln["id"] for ln in out["lines"]] == ["L01", "L02", "L03", "L04"]
+    assert out["lines"][1]["scene"] is None
+    assert any(stage == "script" and "L02" in msg and "scene" in msg for stage, msg in ctx.flags)
