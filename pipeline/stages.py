@@ -332,8 +332,9 @@ def write_approval(ctx: "Ctx", name: str, by="auto (dry-run)"):
 
 # ---------------------------------------------------------------- stage 1: research
 def s01_research(ctx: Ctx):
+    """Claims with sources. A real run reads the user's files and URLs (research.py); a dry run uses the fixture."""
     if not ctx.dry_run:
-        raise NotImplementedError("real source ingestion is not wired in this build; use dry-run")
+        return _s01_from_sources(ctx)
     src = ctx.fixtures / "sample_claims.json"
     data = json.loads(src.read_text(encoding="utf-8"))
     accepted, rejected = {}, []
@@ -362,6 +363,32 @@ def s01_research(ctx: Ctx):
     ctx.p("docs").mkdir(parents=True, exist_ok=True)
     (ctx.p("docs") / "sources.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     return accepted
+
+
+def _s01_from_sources(ctx: Ctx):
+    from . import research
+    sources = list(ctx.settings.get("sources") or [])
+    lang = ctx_language(ctx)
+    found = research.claims_from_sources(sources, lang, require=True)    # raises ValidationError if none
+    accepted = {c["id"]: c for c in found}
+    inputs = [lang, sources, [c["sha256"] for c in found], [c["claim"] for c in found]]
+
+    def produce(tmp):
+        save_json_atomic(tmp, {"claims": list(accepted.values()), "rejected": []})
+
+    run_step(ctx.manifest, "s01_research", inputs, ctx.p("docs", "claims.json"), produce, qa.validate_json, min_bytes=2)
+    _write_sources_md(ctx, accepted.values())
+    return accepted
+
+
+def _write_sources_md(ctx: Ctx, claims):
+    lines = ["# Sources and claims", "", "| id | claim | source | location | confidence | status |",
+             "|---|---|---|---|---|---|"]
+    for c in claims:
+        lines.append(f"| {c['id']} | {c['claim']} | {c['source']} | {c.get('location', '')} | "
+                     f"{c.get('confidence', '')} | {c.get('status', 'ok')} |")
+    ctx.p("docs").mkdir(parents=True, exist_ok=True)
+    (ctx.p("docs") / "sources.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 # ---------------------------------------------------------------- stage 2: script + visual bible

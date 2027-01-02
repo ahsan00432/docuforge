@@ -7,6 +7,7 @@ compare the language code themselves (tests/test_languages.py enforces this).
 Status of each language is stated on its profile (`placeholder`, `tts_engine`). Nothing here is verified
 on a real GPU run; see README.md for what is verified and what is not.
 """
+import dataclasses
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -109,6 +110,20 @@ class Profile:
     placeholder: bool            # True: the translated fixture is not reviewed by a native speaker
     read_number: Callable[[str], str]
     letter_variants: dict        # letter forms mapped to one form before comparison (Urdu: Arabic -> Urdu forms)
+    sentence_splitter: str = "marks"   # "spacy" (English: rule-based sentencizer) | "marks" (split after sentence_end)
+    checks_names: bool = False         # True: capitalised names in a script line must appear in its cited claims
+
+    def split_sentences(self, text: str) -> list:
+        """Sentences of a block of text, in this language's way (no model download)."""
+        if self.sentence_splitter == "spacy":
+            import spacy
+            nlp = spacy.blank(self.code)
+            nlp.add_pipe("sentencizer")
+            parts = [s.text for s in nlp(text).sents]
+        else:
+            marks = "".join(re.escape(m) for m in self.sentence_end)
+            parts = re.split(rf"(?<=[{marks}])\s+", text)
+        return [p.strip() for p in parts if p.strip()]
 
     @property
     def folder_suffix(self) -> str:
@@ -148,6 +163,10 @@ PROFILES = {
         letter_variants={"\u064A": "\u06CC", "\u0643": "\u06A9"},   # Arabic yeh, kaf -> Urdu yeh, keheh
     ),
 }
+
+
+# English: spaCy's sentencizer and the name check. Set after the table so the entries above stay readable.
+PROFILES["en"] = dataclasses.replace(PROFILES["en"], sentence_splitter="spacy", checks_names=True)
 
 
 def profile(code) -> Profile:
