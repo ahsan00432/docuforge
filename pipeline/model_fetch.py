@@ -185,13 +185,35 @@ def _measure_size(url: str, opener):
     return int(value) if value and str(value).isdigit() else None
 
 
+class _NoTokenOnRedirect(urllib.request.HTTPRedirectHandler):
+    """Drops the Authorization header on every redirect. The token is for the Hugging Face host only; the file
+    host a redirect points to (a CDN) must never receive it."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None:
+            for name in list(new.headers):
+                if name.lower() == "authorization":
+                    del new.headers[name]
+            new.unredirected_hdrs.pop("Authorization", None)
+        return new
+
+
+_SAFE_OPENER = urllib.request.build_opener(_NoTokenOnRedirect)
+
+
+def _default_open(req):
+    """urlopen equivalent that never forwards HF_TOKEN across a redirect."""
+    return _SAFE_OPENER.open(req)
+
+
 def _get(url: str, range_from: int, opener):
     req = urllib.request.Request(url, headers=_headers(range_from))
     return opener(req)
 
 
 def fetch_file(url: str, dest: Path, *, expected_size=None, expected_sha256=None, retries=3,
-               opener=urllib.request.urlopen, sleep=time.sleep, log=print) -> dict:
+               opener=_default_open, sleep=time.sleep, log=print) -> dict:
     """Download one file to dest. Resumes a partial .part file; retries transient errors; checks size and sha256.
 
     Returns {"path", "bytes", "seconds", "sha256", "resumed"}. On a failed check the file is removed and FetchError
@@ -245,7 +267,7 @@ def fetch_file(url: str, dest: Path, *, expected_size=None, expected_sha256=None
             "resumed": resumed, "reused": False}
 
 
-def fetch_model(spec: ModelSpec, models_dir: Path = DEFAULT_MODELS_DIR, *, opener=urllib.request.urlopen,
+def fetch_model(spec: ModelSpec, models_dir: Path = DEFAULT_MODELS_DIR, *, opener=_default_open,
                 sleep=time.sleep, log=print, allowed_location: str = "", checksums: dict = None) -> dict:
     """Download every file of one manifest entry, resuming partial files and re-downloading corrupt ones.
 
@@ -309,7 +331,7 @@ def fetch_model(spec: ModelSpec, models_dir: Path = DEFAULT_MODELS_DIR, *, opene
 
 
 def resume_models(specs=MANIFEST, models_dir: Path = DEFAULT_MODELS_DIR, *, only_started: bool = True,
-                  opener=urllib.request.urlopen, sleep=time.sleep, log=print, allowed_location: str = "") -> dict:
+                  opener=_default_open, sleep=time.sleep, log=print, allowed_location: str = "") -> dict:
     """Resume downloads that a previous session started: reuse valid files, resume .part, fix corrupt ones."""
     models_dir = Path(models_dir)
     checksums = load_checksums(models_dir)

@@ -298,3 +298,48 @@ def test_unknown_size_file_is_not_charged_the_whole_repo_size(server, tmp_path, 
     rep = M.fetch_model(_spec_files([M.ModelFile("model.bin")], total=10 ** 15), tmp_path / "models",
                         sleep=lambda s: None)
     assert rep["files"][0]["status"] == "downloaded"
+
+
+# ---------- Phase 1, item 3: HF_TOKEN is not forwarded on a redirect ----------
+def test_hf_token_is_not_sent_to_the_host_a_redirect_points_to(tmp_path, monkeypatch):
+    seen = {"first": [], "second": []}
+    body = b"model-bytes"
+
+    class Target(http.server.BaseHTTPRequestHandler):      # the CDN-like host the redirect points to
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            seen["second"].append(self.headers.get("Authorization"))
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    class Origin(http.server.BaseHTTPRequestHandler):      # the Hugging Face-like host: answers with a redirect
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            seen["first"].append(self.headers.get("Authorization"))
+            self.send_response(302)
+            self.send_header("Location", f"http://localhost:{target_port}/cdn/model.bin")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    target_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Target)
+    target_port = target_srv.server_address[1]
+    origin_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Origin)
+    for srv in (target_srv, origin_srv):
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        monkeypatch.setenv("HF_TOKEN", "hf_TESTONLYTOKEN123")
+        dest = tmp_path / "model.bin"
+        M.fetch_file(f"http://127.0.0.1:{origin_srv.server_address[1]}/repo/resolve/rev/model.bin", dest,
+                     sleep=lambda s: None)
+        assert dest.read_bytes() == body
+        assert seen["first"] == ["Bearer hf_TESTONLYTOKEN123"]   # the token did go to the origin...
+        assert seen["second"] == [None]                           # ...and was not sent after the redirect
+    finally:
+        target_srv.shutdown()
+        origin_srv.shutdown()
