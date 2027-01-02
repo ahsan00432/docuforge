@@ -41,7 +41,7 @@ def test_handle_length_comes_from_config():
 
 
 def _fake_render(calls):
-    def render(ffmpeg, img, out, n, variant):
+    def render(ffmpeg, img, out, n, variant, size=None):
         calls.append(variant)
         out.write_bytes(b"x" * 100)
     return render
@@ -67,7 +67,7 @@ def test_candidate_counts_come_from_config(tmp_path, monkeypatch, default, maxim
     calls = []
     monkeypatch.setattr(S, "render_candidate", _fake_render(calls))
     monkeypatch.setattr(S, "_gate_candidate", _all_fail)
-    monkeypatch.setattr(S, "render_still", lambda ffmpeg, img, out, n: out.write_bytes(b"s" * 100))
+    monkeypatch.setattr(S, "render_still", lambda ffmpeg, img, out, n, size=None: out.write_bytes(b"s" * 100))
     monkeypatch.setattr(S.qa, "validate_video", lambda *a, **k: True)
     ctx = _ctx(tmp_path, dict(CFG, candidates_default=default, candidates_max=maximum))
     S._generate_candidates(ctx, "ffmpeg", SHOT, tmp_path / "kf.png")

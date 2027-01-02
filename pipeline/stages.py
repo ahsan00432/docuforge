@@ -26,7 +26,7 @@ from .errors import GateRequired, ValidationError
 from .resources import find_bin
 from .layout import layout_for  # noqa: F401
 from .graphics import draw_checked, load_font, render_label, render_title, require_raqm, shorten_to_fit  # noqa: F401
-from .aspect import frame_size
+from .aspect import frame_size, gen_frame_size
 from .state import Manifest, mark_status, run_step, save_json_atomic, sha256_of
 
 SR = 48000
@@ -40,7 +40,7 @@ STUB_NOTES = {
     "keyframes": "Procedural gradient frames, not FLUX.2 images. No identity references generated.",
     "video": "Ken-Burns zoompan from the keyframe (the spec's last-resort fallback), not HunyuanVideo. "
              "Identity and prompt-match scores are fixed at 1.0.",
-    "upscale": "Real-ESRGAN upscale skipped. Clips are rendered by ffmpeg at the frame size (1920x1080 for 16:9) from keyframes drawn at that size (no AI upscaling).",
+    "upscale": "Real-ESRGAN upscale skipped. Footage is generated at the GEN_RES size (360p or 480p) and scaled with lanczos to the frame (1920x1080 for 16:9; no AI upscaling).",
     "music": "Generated chord pad, not licensed music. Ambience is generated brown noise.",
     "lufs": "Loudness is RMS-normalised only; LUFS not measured (no pyloudnorm).",
     "text": "Titles and labels are drawn with Raqm shaping and the pinned font for each language; glyph coverage "
@@ -398,6 +398,16 @@ def size_of(ctx: Ctx):
     return frame_size(aspect_of(ctx))
 
 
+def gen_res_of(ctx: Ctx) -> str:
+    """GEN_RES: 360p or 480p for the generated footage (command line / run.py block / config.yaml, default 360p)."""
+    return ctx.settings.get("gen_res") or ctx.cfg.get("gen_res") or "360p"
+
+
+def gen_size_of(ctx: Ctx):
+    """Size the generated footage is made at: the aspect ratio at GEN_RES. Titles and the preview use size_of."""
+    return gen_frame_size(aspect_of(ctx), gen_res_of(ctx))
+
+
 def ctx_language(ctx: Ctx) -> str:
     """The effective language: command line / run.py block / config (dry run defaults to en)."""
     return ctx.settings.get("language") or ctx.cfg.get("language") or "en"
@@ -659,7 +669,7 @@ def s04_shots(ctx: Ctx, script: dict, durations: dict):
 
 
 # ---------------------------------------------------------------- stage 5: keyframes
-KEYFRAME_VERSION = "keyframe-v2-language-font"   # bump when the stub keyframe changes
+KEYFRAME_VERSION = "keyframe-v3-gen-res"   # bump when the stub keyframe changes
 
 
 def keyframe_text(shot):
@@ -690,10 +700,12 @@ def render_keyframe(shot, path, size=(W, H), prof=None):
 
 def s05_keyframes(ctx: Ctx, shots, vb):
     prof = languages.profile(ctx_language(ctx))
+    gen = gen_size_of(ctx)                       # keyframes are drawn at the generated size (GEN_RES)
     for shot in shots:
         out = ctx.p("media", "keyframes", f"{shot['id']}.png")
-        run_step(ctx.manifest, f"s05_keyframe:{shot['id']}", [shot, vb, aspect_of(ctx), prof.code, KEYFRAME_VERSION],
-                 out, lambda tmp, s=shot: render_keyframe(s, tmp, size_of(ctx), prof), qa.validate_png,
+        run_step(ctx.manifest, f"s05_keyframe:{shot['id']}",
+                 [shot, vb, aspect_of(ctx), gen_res_of(ctx), prof.code, KEYFRAME_VERSION],
+                 out, lambda tmp, s=shot: render_keyframe(s, tmp, gen, prof), qa.validate_png,
                  min_bytes=ctx.cfg["min_bytes"]["png"])
     ctx.flag("keyframes", STUB_NOTES["keyframes"])
 
@@ -704,11 +716,14 @@ def _native_size(img):
         return im.size
 
 
-def render_candidate(ffmpeg, img, out, n, variant, size=None):
-    """Zoom a keyframe into a clip of the frame size. The source is scaled to cover the frame and cropped,
-    never stretched; a keyframe already at the frame size passes through unchanged."""
-    w, h = size or _native_size(img)
-    sw, sh = round(w * 4 / 3), round(h * 4 / 3)          # zoom headroom: 2560x1440 for 16:9, as before
+def _candidate_vf(src, out, variant, n):
+    """Filter for a zoom clip: zoompan at the source (generated) size, then lanczos to the output frame.
+
+    The source is scaled to cover the zoom headroom and cropped, never stretched. The output is scaled to cover
+    the frame and cropped to it, so a generated size that is not exactly the frame ratio is not distorted."""
+    w, h = src
+    ow, oh = out
+    sw, sh = round(w * 4 / 3), round(h * 4 / 3)          # zoom headroom: 2560x1440 for 1920x1080 sources
     if variant == 1:
         z, x = "min(zoom+0.0010,1.25)", "iw/2-(iw/zoom/2)"
     elif variant == 2:
@@ -718,16 +733,34 @@ def render_candidate(ffmpeg, img, out, n, variant, size=None):
     y = "ih/2-(ih/zoom/2)"
     vf = (f"scale={sw}:{sh}:force_original_aspect_ratio=increase,crop={sw}:{sh},"
           f"zoompan=z='{z}':x='{x}':y='{y}':d={n}:s={w}x{h}:fps=24,format=yuv420p")
-    cmd = [ffmpeg, "-v", "error", "-y", "-loop", "1", "-i", str(img), "-vf", vf,
+    if (ow, oh) != (w, h):
+        vf += f",scale={ow}:{oh}:flags=lanczos:force_original_aspect_ratio=increase,crop={ow}:{oh}"
+    return vf
+
+
+def _still_vf(src, out):
+    """Filter for a still: the source covers the output frame (lanczos when it is scaled), cropped, never stretched."""
+    (w, h), (ow, oh) = src, out
+    flags = ":flags=lanczos" if (ow, oh) != (w, h) else ""
+    return f"scale={ow}:{oh}{flags}:force_original_aspect_ratio=increase,crop={ow}:{oh},format=yuv420p,fps=24"
+
+
+def render_candidate(ffmpeg, img, out, n, variant, size=None):
+    """Zoom a keyframe into a clip. `size` is the output frame (default: the keyframe's own size); the keyframe is
+    the generated footage, so a smaller keyframe is zoomed at its own size and then scaled up with lanczos."""
+    src = _native_size(img)
+    out_size = size or src
+    cmd = [ffmpeg, "-v", "error", "-y", "-loop", "1", "-i", str(img), "-vf", _candidate_vf(src, out_size, variant, n),
            "-frames:v", str(n), "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
            "-pix_fmt", "yuv420p", str(out)]
     subprocess.run(cmd, check=True, capture_output=True, text=True)
 
 
 def render_still(ffmpeg, img, out, n, size=None):
-    w, h = size or _native_size(img)
+    src = _native_size(img)
+    out_size = size or src
     cmd = [ffmpeg, "-v", "error", "-y", "-loop", "1", "-i", str(img),
-           "-vf", f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},format=yuv420p,fps=24",
+           "-vf", _still_vf(src, out_size),
            "-frames:v", str(n),
            "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p", str(out)]
     subprocess.run(cmd, check=True, capture_output=True, text=True)
@@ -809,7 +842,7 @@ def _generate_candidates(ctx: Ctx, ffmpeg, shot, kf, on_candidate=None, cache_ke
         name = f"c{k}"
         path = stage / f"{sid}_{name}.mp4"
         if not _candidate_on_disk(ctx, sid, name, cache_key, path):
-            render_candidate(ffmpeg, kf, path, n, k)
+            render_candidate(ffmpeg, kf, path, n, k, frame)
         cand = dict(_gate_candidate(path, n), name=name)
         if cand["pass"] and qa.video_size(path) != frame:
             cand["pass"] = False
@@ -823,7 +856,7 @@ def _generate_candidates(ctx: Ctx, ffmpeg, shot, kf, on_candidate=None, cache_ke
     if not any(c["pass"] for c in cands):
         still = stage / f"{sid}_still.mp4"
         if not _candidate_on_disk(ctx, sid, "still", cache_key, still):
-            render_still(ffmpeg, kf, still, n)
+            render_still(ffmpeg, kf, still, n, frame)
         if not qa.validate_video(still, expect_frames=n, expect_size=frame):
             raise ValidationError(f"{sid}: even the still fallback failed")
         cand = {"name": "still", "path": still, "pass": True, "motion": 0.0, "sharp": 0.0, "score": 0.0,
@@ -845,7 +878,7 @@ def _choose_winner(ctx: Ctx, sid, cands, want):
     return best["name"], ("fallback still" if best["name"] == "still" else "highest passing score")
 
 
-VIDEO_VERSION = "zoompan-v4-aspect"   # bump when the candidate renderer or its scoring changes
+VIDEO_VERSION = "zoompan-v5-gen-res"   # bump when the candidate renderer or its scoring changes
 
 
 def _placement_path(ctx: Ctx, sid):
@@ -917,7 +950,7 @@ def generation_inputs(ctx: Ctx, shot, kf_hash):
     if shot.get("engine"):
         return [json.dumps(shot["engine"], sort_keys=True), shot["gen_frames"], aspect_of(ctx),
                 ctx_language(ctx), ENGINE_VERSION]
-    return [kf_hash, shot["gen_frames"], shot["seed"], VIDEO_VERSION, aspect_of(ctx)]
+    return [kf_hash, shot["gen_frames"], shot["seed"], VIDEO_VERSION, aspect_of(ctx), gen_res_of(ctx)]
 
 
 def engine_candidates(ctx: Ctx, ffmpeg, shot, on_candidate=None, cache_key=None):
@@ -1002,6 +1035,9 @@ def s06_video(ctx: Ctx, shots, kf_hashes):
         w = csv.DictWriter(f, fieldnames=["shot", "candidate", "seed", "score", "motion", "sharpness", "pass", "reason"])
         w.writeheader()
         w.writerows(rows)
+    gw, gh = gen_size_of(ctx)
+    fw, fh = size_of(ctx)
+    ctx.flag("video", f"generated footage {gw}x{gh} ({gen_res_of(ctx)}), scaled to {fw}x{fh} with lanczos")
     ctx.flag("video", STUB_NOTES["video"])
     ctx.flag("video", STUB_NOTES["upscale"])
 

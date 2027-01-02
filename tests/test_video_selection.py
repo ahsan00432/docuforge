@@ -111,11 +111,11 @@ def _freeze_variants(monkeypatch, frozen):
     """Make the candidates with the given variant numbers frozen (no motion); others render normally."""
     real = S.render_candidate
 
-    def render(ffmpeg, img, out, n, variant):
+    def render(ffmpeg, img, out, n, variant, size=None):
         if variant in frozen:
-            S.render_still(ffmpeg, img, out, n)
+            S.render_still(ffmpeg, img, out, n, size)
         else:
-            real(ffmpeg, img, out, n, variant)
+            real(ffmpeg, img, out, n, variant, size)
 
     monkeypatch.setattr(S, "render_candidate", render)
 
@@ -147,10 +147,10 @@ def test_manifest_is_saved_atomically_after_each_video_candidate(ctx, monkeypatc
         snapshots.append(dict(m.get("candidates", {})))
     monkeypatch.setattr(ctx.manifest, "set_candidate", tracking_set)
     real = S.render_candidate
-    def cut(ffmpeg, img, out, n, variant):
+    def cut(ffmpeg, img, out, n, variant, size=None):
         if variant == 2:
             raise KeyboardInterrupt("simulated session cut")   # mid-item stop
-        real(ffmpeg, img, out, n, variant)
+        real(ffmpeg, img, out, n, variant, size)
     monkeypatch.setattr(S, "render_candidate", cut)
     with pytest.raises(KeyboardInterrupt):
         S.s06_video(ctx, [_shot()], {SID: "kf-digest"})
