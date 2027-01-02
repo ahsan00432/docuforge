@@ -122,6 +122,9 @@ def venv_python(venv: Path) -> str:
 def env_fingerprint(repo: Path, py_version: str) -> str:
     """Hash of the pinned requirements and the Python version; stored in the venv after a good install."""
     req = (Path(repo) / "requirements.txt").read_bytes()
+    gpu = Path(repo) / "requirements-gpu.txt"
+    if gpu.exists():
+        req += b"\n--requirements-gpu--\n" + gpu.read_bytes()
     return hashlib.sha256(py_version.encode("utf-8") + b"\0" + req).hexdigest()
 
 
@@ -257,6 +260,10 @@ def install_requirements(py: str, repo: Path, reuse_torch: bool) -> None:
         log("installing torch with the requirements (no usable CUDA torch found)")
     subprocess.run([py, "-m", "pip", "install", "-q", "--upgrade", "pip"], check=True)
     subprocess.run([py, "-m", "pip", "install", "-q", "-r", str(target)], check=True)
+    gpu = repo / "requirements-gpu.txt"
+    if gpu.exists():
+        log("installing the pinned GPU packages (requirements-gpu.txt)")
+        subprocess.run([py, "-m", "pip", "install", "-q", "-r", str(gpu)], check=True)
 
 
 def resume_model_downloads(models_dir: Path = None, log=log) -> dict:

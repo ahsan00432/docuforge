@@ -250,3 +250,33 @@ def test_ensure_repo_fetches_a_non_main_branch_and_updates_it(tmp_path):
     _git(src, "commit", "-q", "-am", "branch 2")
     K.ensure_repo(url, "arena/x", dest)                # the second run updates the same clone
     assert (dest / "a.txt").read_text(encoding="utf-8") == "branch 2"
+
+
+def test_gpu_packages_are_pinned_in_their_own_file_and_not_in_the_cpu_requirements():
+    gpu_req = (ROOT / "requirements-gpu.txt").read_text(encoding="utf-8")
+    assert "kokoro==0.9.4" in gpu_req and "faster-whisper==1.1.1" in gpu_req
+    assert "kokoro==" not in (ROOT / "requirements.txt").read_text(encoding="utf-8")
+
+
+def test_install_also_installs_the_gpu_requirements(tmp_path, monkeypatch):
+    repo = _fake_repo(tmp_path)
+    (repo / "requirements-gpu.txt").write_text("kokoro==0.9.4\n", encoding="utf-8")
+    calls = []
+
+    class Done:
+        returncode = 0
+    monkeypatch.setattr(K.subprocess, "run", lambda cmd, **kw: calls.append(cmd) or Done())
+    K.install_requirements("py", repo, reuse_torch=False)
+    targets = [c[-1] for c in calls if "-r" in c]
+    assert any(t.endswith("requirements.txt") for t in targets)
+    assert any(t.endswith("requirements-gpu.txt") for t in targets)
+
+
+def test_fingerprint_changes_when_the_gpu_requirements_change(tmp_path):
+    repo = _fake_repo(tmp_path)
+    a = K.env_fingerprint(repo, "3.11.2")
+    (repo / "requirements-gpu.txt").write_text("kokoro==0.9.4\n", encoding="utf-8")
+    b = K.env_fingerprint(repo, "3.11.2")
+    (repo / "requirements-gpu.txt").write_text("kokoro==0.9.5\n", encoding="utf-8")
+    c = K.env_fingerprint(repo, "3.11.2")
+    assert len({a, b, c}) == 3

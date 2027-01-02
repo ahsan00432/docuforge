@@ -10,5 +10,5 @@ PyYAML==6.0.4
 pytest==9.0.3
 # Provides ffmpeg and ffprobe on Linux hosts that do not have them (find_bin uses PATH first).
 static-ffmpeg==3.0
-# Not pinned here, optional: torch / transformers / kokoro / faster-whisper are needed only for real GPU runs on Kaggle.
+# Not pinned here: torch, kokoro and faster-whisper (GPU runs) are in requirements-gpu.txt; torch comes from Kaggle.
 fonttools==4.69.1

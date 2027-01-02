@@ -1,0 +1,5 @@
+# Pinned packages for real runs on Kaggle (Phase 2). Installed after requirements.txt by tools/kaggle_run.py.
+# kokoro: English TTS (hexgrad/Kokoro-82M, weights from pipeline/model_fetch.py at the pinned revision).
+# faster-whisper: speech check (deepdml/faster-whisper-large-v3-turbo-ct2, pinned revision).
+kokoro==0.9.4
+faster-whisper==1.1.1
